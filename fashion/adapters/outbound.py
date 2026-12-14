@@ -1,4 +1,5 @@
 # Вихідні адаптери
+from dataclasses import replace
 from uuid import UUID
 
 from fashion.application.dto import (
@@ -13,13 +14,42 @@ from fashion.domain.models import Brand, Collection, Designer, Garment
 
 
 #MongoDB
+# Клієнт MongoDB треба створювати з uuidRepresentation="standard", щоб UUID зберігались як _id.
 class MongoDesignerRepository(DesignerRepository):
-    def __init__(self, db): ...
-    def create(self, entity: Designer) -> Designer: ...
-    def get_by_id(self, id: UUID) -> Designer | None: ...
-    def get_all(self, page: int = 0, size: int = 20) -> list[Designer]: ...
-    def update(self, id: UUID, entity: Designer) -> Designer: ...
-    def delete(self, id: UUID) -> None: ...
+    def __init__(self, db):
+        self._collection = db["designers"]
+
+    @staticmethod
+    def _to_document(entity: Designer) -> dict:
+        return {"_id": entity.id, "name": entity.name,
+                "biography": entity.biography, "style": entity.style}
+
+    @staticmethod
+    def _to_entity(document: dict) -> Designer:
+        return Designer(id=document["_id"], name=document["name"],
+                        biography=document["biography"], style=document["style"])
+
+    def create(self, entity: Designer) -> Designer:
+        self._collection.insert_one(self._to_document(entity))
+        return entity
+
+    def get_by_id(self, id: UUID) -> Designer | None:
+        document = self._collection.find_one({"_id": id})
+        return self._to_entity(document) if document else None
+
+    def get_all(self, page: int = 0, size: int = 20) -> list[Designer]:
+        cursor = self._collection.find().sort("name").skip(page * size).limit(size)
+        return [self._to_entity(d) for d in cursor]
+
+    def update(self, id: UUID, entity: Designer) -> Designer:
+        updated = replace(entity, id=id)
+        result = self._collection.replace_one({"_id": id}, self._to_document(updated))
+        if result.matched_count == 0:
+            raise LookupError(f"Designer {id} not found")
+        return updated
+
+    def delete(self, id: UUID) -> None:
+        self._collection.delete_one({"_id": id})
 
 
 class MongoBrandRepository(BrandRepository):

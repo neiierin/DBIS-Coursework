@@ -1,0 +1,33 @@
+# Локальне середовище: застосунок + MongoDB.
+# Запуск:   docker compose up --build
+# Зупинка:  docker compose down      (дані MongoDB лишаються в томі mongo-data, логи - у ./logs)
+services:
+  mongo:
+    image: mongo:7
+    container_name: fashion-mongo
+    ports:
+      - "27017:27017"          # щоб застосунок можна було запускати й локально, поза контейнером
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  app:
+    build: .
+    image: fashion-app:dev
+    container_name: fashion-app
+    environment:
+      MONGO_URI: mongodb://mongo:27017   # "mongo" - ім'я сервісу в мережі compose
+      MONGO_DB: fashion
+      LOG_DIR: /app/logs
+    volumes:
+      - ./logs:/app/logs                 # логи пишуться на комп'ютер і переживають видалення контейнера
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+volumes:
+  mongo-data:
