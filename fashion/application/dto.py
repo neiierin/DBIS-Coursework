@@ -21,7 +21,9 @@ class DesignerDto:
 
 @dataclass
 class CollaborationDto:
-    partner_designer: DesignerDto
+    """Колаборація: інший дизайнер, з яким разом розроблено колекцію (обхід графа Neo4j)."""
+    partner_id: UUID
+    partner_name: str
     collection_id: UUID
     collection_title: str
     year: int
@@ -119,6 +121,19 @@ class CollectionDetailsDto:
     garments: list[GarmentDto]
 
 
+@dataclass
+class GenerationBatchDto:
+    """Пакет від генератора: id призначені заздалегідь, посилання ведуть на вже записані
+    сутності або на сутності з цього ж пакета (записуються в порядку designers → garments)."""
+    designers: list[DesignerDto] = field(default_factory=list)
+    brands: list[BrandDto] = field(default_factory=list)
+    collections: list[CollectionDto] = field(default_factory=list)
+    garments: list[GarmentDto] = field(default_factory=list)
+
+    def size(self) -> int:
+        return len(self.designers) + len(self.brands) + len(self.collections) + len(self.garments)
+
+
 #Search
 @dataclass
 class SearchRequestDto:
@@ -126,6 +141,7 @@ class SearchRequestDto:
     entity_types: list[str] = field(default_factory=lambda: ["collection", "designer"])
     page: int = 0
     size: int = 20
+    stems: list[str] = field(default_factory=list)   # основи слів запиту — для підсвічування форм слова
 
 
 @dataclass
@@ -141,6 +157,21 @@ class SearchHitDto:
 class SearchResultDto:
     total: int
     hits: list[SearchHitDto] = field(default_factory=list)
+    cached: bool = False          # відповідь узято з Redis
+    cache_key: str = ""           # нормалізований ключ кешу
+    took_ms: float = 0.0
+
+
+@dataclass
+class SearchLogEntryDto:
+    """Рядок статистики пошуку: останні запити користувачів і їхній статус."""
+    query: str
+    cache_key: str
+    total: int
+    status: str                   # «Знайдено» | «Пусто»
+    cached: bool
+    took_ms: float
+    at: float                     # unix-час
 
 
 #Шарди та map-reduce
@@ -191,7 +222,67 @@ class ShardDistributionDto:
     counts: dict[str, int]  # колекція MongoDB -> кількість документів на шарді
 
 
+#Рекомендації
+@dataclass
+class BrandSimilarityDto:
+    """Результат графового запиту: чим бренд схожий на заданий."""
+    brand_id: UUID
+    shared_designers: int         # дизайнери, що працювали на обидва бренди
+    same_style: bool              # та сама стилістика (style_category)
+
+
+@dataclass
+class SimilarBrandDto:
+    brand: BrandDto
+    shared_designers: int
+    same_style: bool
+
+
 @dataclass
 class RecommendationDto:
-    similar_brands: list[BrandDto] = field(default_factory=list)
+    similar_brands: list[SimilarBrandDto] = field(default_factory=list)
     same_collection_garments: list[GarmentDto] = field(default_factory=list)
+
+
+@dataclass
+class GarmentDetailsDto:
+    """Картка моделі одягу: колекція, бренд і рекомендації (речі з тієї ж колекції, схожі бренди)."""
+    garment: GarmentDto
+    collection: CollectionDto
+    brand: BrandDto
+    recommendations: RecommendationDto
+
+
+#Моніторинг генератора і фонового читання
+@dataclass
+class WorkerRatesDto:
+    generator: float              # цільова швидкість запису, записів/с
+    reader: float                 # цільова швидкість фонового читання, читань/с
+
+
+@dataclass
+class RateSampleDto:
+    at: float
+    write_rate: float             # док/с за лічильником MongoDB
+    generated_rate: float         # записів/с за лічильником генератора
+    read_rate: float              # читань/с фонового читача
+
+
+@dataclass
+class MonitorStatsDto:
+    rates: WorkerRatesDto
+    generated_total: int          # скільки записів згенеровано («переглянуто ресурсів»)
+    generator_failed: int         # записів у пакетах, які не вдалося записати з першої спроби
+    saved_total: int              # документів у MongoDB (запит до БД)
+    saved_by_collection: dict[str, int]
+    count_ms: float               # скільки тривав запит кількості документів
+    write_rate: float
+    generated_rate: float
+    reads_total: int
+    read_rate: float
+    read_errors: int
+    read_skipped: int             # читання, пропущені через перевантаження (БД не встигає)
+    read_repeat_share: float      # частка повторних читань (≤ 0.2)
+    read_latency_ms: dict[str, float]
+    history: list[RateSampleDto] = field(default_factory=list)
+    recent_searches: list[SearchLogEntryDto] = field(default_factory=list)

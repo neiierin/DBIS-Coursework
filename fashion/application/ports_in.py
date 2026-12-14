@@ -45,6 +45,8 @@ class CollectionUseCase(ABC):
     def add_garment(self, dto: GarmentCreateDto) -> GarmentDto: ...
     @abstractmethod
     def delete_garment(self, garment_id: UUID) -> None: ...
+    @abstractmethod
+    def sample_collection_ids(self, count: int) -> list[UUID]: ...
 
 
 class SearchUseCase(ABC):
@@ -54,9 +56,11 @@ class SearchUseCase(ABC):
 
 class RecommendationUseCase(ABC):
     @abstractmethod
-    def recommend_for_brand(self, brand_id: UUID) -> RecommendationDto: ...
+    def recommend_for_brand(self, brand_id: UUID) -> RecommendationDto:
+        """Схожі бренди за стилістикою і спільними дизайнерами."""
     @abstractmethod
-    def recommend_for_collection(self, collection_id: UUID) -> RecommendationDto: ...
+    def garment_card(self, garment_id: UUID) -> GarmentDetailsDto:
+        """Модель одягу + речі з тієї ж колекції + схожі бренди."""
 
 
 class AnalyticsUseCase(ABC):
@@ -70,10 +74,24 @@ class AnalyticsUseCase(ABC):
 class GenerationUseCase(ABC):
     """Запис даних від генератора."""
     @abstractmethod
-    def save_designer(self, dto: DesignerCreateDto) -> DesignerDto: ...
+    def save_batch(self, batch: GenerationBatchDto) -> int:
+        """Пакет -> MongoDB, Elasticsearch, Neo4j. Повертає кількість записаних сутностей."""
+
+
+class MonitoringUseCase(ABC):
+    """Панель керування: швидкості генератора і фонового читача, статистика в реальному часі."""
     @abstractmethod
-    def save_brand(self, dto: BrandCreateDto) -> BrandDto: ...
+    def stats(self) -> MonitorStatsDto: ...
     @abstractmethod
-    def save_collection(self, dto: CollectionCreateDto) -> CollectionDto: ...
+    def get_rates(self) -> WorkerRatesDto: ...
     @abstractmethod
-    def save_garment(self, dto: GarmentCreateDto) -> GarmentDto: ...
+    def set_rates(self, generator: float | None, reader: float | None) -> WorkerRatesDto: ...
+
+
+class WorkerUseCase(ABC):
+    """Порт для фонових воркерів (генератор, читач): цільова швидкість і звіт про роботу."""
+    @abstractmethod
+    def target_rate(self, worker: str) -> float | None: ...
+    @abstractmethod
+    def report(self, worker: str, counters: dict[str, int],
+               latencies_ms: list[float] | None = None) -> None: ...

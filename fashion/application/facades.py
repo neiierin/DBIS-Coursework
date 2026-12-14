@@ -1,14 +1,16 @@
+import time
 from uuid import UUID
 
 from fashion.application.dto import *  # noqa: F401,F403
 from fashion.application.ports_in import (
     AnalyticsUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
-    RecommendationUseCase, SearchUseCase,
+    MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
 from fashion.application.services import (
     BrandInformationService, BrandRecommendationService, CollaborationService,
     CollectionInformationService, DataGenerationService, DesignerInformationService,
-    FullTextSearchService, GarmentInformationService, SearchCacheService, ShardMapReduceService,
+    FullTextSearchService, GarmentInformationService, MonitoringService, SearchCacheService,
+    SearchStatisticsService, ShardMapReduceService,
 )
 
 
@@ -108,20 +110,31 @@ class CollectionFacade(CollectionUseCase):
     def delete_garment(self, garment_id: UUID) -> None:
         self._garments.delete(garment_id)
 
+    def sample_collection_ids(self, count: int) -> list[UUID]:
+        return self._information.sample_ids(count)
+
 
 class SearchFacade(SearchUseCase):
-    def __init__(self, search: FullTextSearchService, cache: SearchCacheService | None = None):
+    """Пошук: Redis (нормалізований ключ) -> при промаху Elasticsearch -> запис у кеш і в статистику."""
+    def __init__(self, search: FullTextSearchService, cache: SearchCacheService | None = None,
+                 statistics: SearchStatisticsService | None = None):
         self._search = search
-        self._cache = cache  # None, доки Redis не підключено
+        self._cache = cache
+        self._statistics = statistics
 
     def search(self, request: SearchRequestDto) -> SearchResultDto:
-        if self._cache:
-            cached = self._cache.get_cached(request)
-            if cached is not None:
-                return cached
-        result = self._search.search(request)
-        if self._cache:
-            self._cache.put_cached(request, result)
+        if not request.query.strip():
+            return SearchResultDto(total=0)
+        started = time.perf_counter()
+        result = self._cache.get_cached(request) if self._cache else None
+        if result is None:
+            result = self._search.search(request)
+            if self._cache:
+                self._cache.put_cached(request, result)
+                result.cache_key = self._cache.key(request)
+        result.took_ms = round((time.perf_counter() - started) * 1000, 2)
+        if self._statistics:
+            self._statistics.record(request, result)
         return result
 
 
@@ -138,23 +151,58 @@ class AnalyticsFacade(AnalyticsUseCase):
 
 class RecommendationFacade(RecommendationUseCase):
     def __init__(self, recommendation: BrandRecommendationService,
-                 collections: CollectionInformationService): ...
-    def recommend_for_brand(self, brand_id: UUID) -> RecommendationDto: ...
-    def recommend_for_collection(self, collection_id: UUID) -> RecommendationDto: ...
+                 brands: BrandInformationService,
+                 collections: CollectionInformationService,
+                 garments: GarmentInformationService):
+        self._recommendation = recommendation
+        self._brands = brands
+        self._collections = collections
+        self._garments = garments
+
+    def recommend_for_brand(self, brand_id: UUID) -> RecommendationDto:
+        self._brands.get_by_id(brand_id)  # 404, якщо бренду немає
+        return RecommendationDto(similar_brands=self._recommendation.similar_brands(brand_id))
+
+    def garment_card(self, garment_id: UUID) -> GarmentDetailsDto:
+        garment = self._garments.get_by_id(garment_id)
+        collection = self._collections.get_by_id(garment.collection_id)
+        return GarmentDetailsDto(
+            garment=garment,
+            collection=collection,
+            brand=self._brands.get_by_id(collection.brand_id),
+            recommendations=RecommendationDto(
+                similar_brands=self._recommendation.similar_brands(collection.brand_id),
+                same_collection_garments=self._recommendation.same_collection_garments(
+                    collection.id, exclude_id=garment.id),
+            ),
+        )
 
 
 class GenerationFacade(GenerationUseCase):
     def __init__(self, generation: DataGenerationService):
         self._generation = generation
 
-    def save_designer(self, dto: DesignerCreateDto) -> DesignerDto:
-        return self._generation.save_designer(dto)
+    def save_batch(self, batch: GenerationBatchDto) -> int:
+        return self._generation.save_batch(batch)
 
-    def save_brand(self, dto: BrandCreateDto) -> BrandDto:
-        return self._generation.save_brand(dto)
 
-    def save_collection(self, dto: CollectionCreateDto) -> CollectionDto:
-        return self._generation.save_collection(dto)
+class MonitoringFacade(MonitoringUseCase, WorkerUseCase):
+    """Панель керування (UI) і фонові воркери працюють з тим самим станом у Redis."""
+    def __init__(self, monitoring: MonitoringService):
+        self._monitoring = monitoring
 
-    def save_garment(self, dto: GarmentCreateDto) -> GarmentDto:
-        return self._generation.save_garment(dto)
+    def stats(self) -> MonitorStatsDto:
+        return self._monitoring.stats()
+
+    def get_rates(self) -> WorkerRatesDto:
+        return self._monitoring.get_rates()
+
+    def set_rates(self, generator: float | None, reader: float | None) -> WorkerRatesDto:
+        return self._monitoring.set_rates(generator, reader)
+
+    def target_rate(self, worker: str) -> float | None:
+        return self._monitoring.target_rate(worker)
+
+    def report(self, worker: str, counters: dict[str, int],
+               latencies_ms: list[float] | None = None) -> None:
+        self._monitoring.report(worker, counters, latencies_ms)

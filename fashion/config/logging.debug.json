@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "filters": {
+    "hostname": {"()": "fashion.logging_setup.HostnameFilter"}
+  },
+  "formatters": {
+    "default": {"format": "%(asctime)s %(levelname)s [%(hostname)s] %(name)s: %(message)s"}
+  },
+  "handlers": {
+    "console": {"class": "logging.StreamHandler", "stream": "ext://sys.stdout",
+                "formatter": "default", "filters": ["hostname"]},
+    "file": {"class": "logging.FileHandler", "filename": "{log_file}", "encoding": "utf-8",
+             "formatter": "default", "filters": ["hostname"]}
+  },
+  "loggers": {
+    "fashion": {"level": "DEBUG"},
+    "fashion.db": {"level": "DEBUG"},
+    "uvicorn.access": {"level": "INFO"},
+    "elastic_transport": {"level": "INFO"},
+    "neo4j": {"level": "WARNING"},
+    "pymongo": {"level": "WARNING"},
+    "httpx": {"level": "WARNING"}
+  },
+  "root": {"level": "INFO", "handlers": ["console", "file"]}
+}

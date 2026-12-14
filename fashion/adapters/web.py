@@ -1,32 +1,60 @@
 """HTTP-адаптер: FastAPI-маршрути -> REST-контролери; статичний фронтенд з web_static/.
 
 Повний шлях запиту: браузер -> маршрут FastAPI -> *Controller -> *Facade (UseCase)
--> *Service -> *Repository (порт) -> Mongo*/Elasticsearch-адаптер -> БД і назад.
+-> *Service -> *Repository (порт) -> адаптер MongoDB / Elasticsearch / Neo4j / Redis -> БД і назад.
 """
+import logging
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from elastic_transport import ConnectionError as EsConnectionError
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from pymongo.errors import ConnectionFailure, PyMongoError
+from redis import RedisError
 
 from fashion.adapters.inbound import (
     AnalyticsController, BrandController, CollectionController, DesignerController,
-    SearchController,
+    MonitorController, RecommendationController, SearchController,
 )
 from fashion.application.dto import (
     BrandCreateDto, CollectionCreateDto, DesignerCreateDto, GarmentCreateDto,
 )
-from fashion.application.errors import IntegrityViolationError, NotFoundError
-from fashion.domain.models import SEASONS
+from fashion.application.errors import (
+    DependencyUnavailableError, IntegrityViolationError, NotFoundError,
+)
+from fashion.domain.models import SEASON_LABELS
 
 STATIC_DIR = Path(__file__).parent / "web_static"
+log = logging.getLogger("fashion.web")
+
+DOCUMENT_VALIDATION_FAILURE = 121
+# HostUnreachable, HostNotFound, ShutdownInProgress, NetworkTimeout, NotWritablePrimary,
+# FailedToSatisfyReadPreference, PrimarySteppedDown, NotPrimaryNoSecondaryOk, ...
+MONGO_UNAVAILABLE_CODES = {6, 7, 89, 91, 133, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436}
 
 
-def create_app(designers: DesignerController, brands: BrandController,
-               collections: CollectionController, search: SearchController | None,
-               analytics: AnalyticsController) -> FastAPI:
-    app = FastAPI(title="Fashion DBIS", description="Дизайнери, бренди, колекції, моделі одягу")
+@dataclass
+class Controllers:
+    designers: DesignerController
+    brands: BrandController
+    collections: CollectionController
+    search: SearchController | None
+    analytics: AnalyticsController
+    recommendations: RecommendationController
+    monitor: MonitorController | None
+
+
+class RatesRequest(BaseModel):
+    generator: float | None = None
+    reader: float | None = None
+
+
+def create_app(c: Controllers) -> FastAPI:
+    app = FastAPI(title="Fashion DBIS", description="Модні бренди та дизайнери: колекції, моделі одягу")
 
     @app.exception_handler(NotFoundError)
     async def not_found(_: Request, error: NotFoundError):
@@ -36,100 +64,159 @@ def create_app(designers: DesignerController, brands: BrandController,
     async def conflict(_: Request, error: IntegrityViolationError):
         return JSONResponse(status_code=409, content={"detail": str(error)})
 
+    @app.exception_handler(DependencyUnavailableError)
+    async def unavailable(_: Request, error: DependencyUnavailableError):
+        return JSONResponse(status_code=503, content={"detail": str(error)})
+
+    # Збої сховищ: недоступний шард / вузол -> 503 (спробуйте пізніше), а не «внутрішня помилка» 500
+    @app.exception_handler(PyMongoError)
+    async def mongo_error(_: Request, error: PyMongoError):
+        code = getattr(error, "code", None)
+        if code == DOCUMENT_VALIDATION_FAILURE:
+            return JSONResponse(status_code=422, content={"detail": f"Документ не пройшов $jsonSchema: {error}"})
+        if isinstance(error, ConnectionFailure) or code in MONGO_UNAVAILABLE_CODES:
+            log.error("MongoDB недоступна: %s", error)
+            return JSONResponse(status_code=503, content={"detail": "Частина сховища MongoDB тимчасово "
+                                                                    f"недоступна (шард/вузол): {error}"})
+        log.exception("Помилка MongoDB")
+        return JSONResponse(status_code=500, content={"detail": str(error)})
+
+    @app.exception_handler(EsConnectionError)
+    async def es_error(_: Request, error: EsConnectionError):
+        log.error("Elasticsearch недоступний: %s", error)
+        return JSONResponse(status_code=503, content={"detail": "Пошук тимчасово недоступний"})
+
+    @app.exception_handler(RedisError)
+    async def redis_error(_: Request, error: RedisError):
+        log.error("Redis недоступний: %s", error)
+        return JSONResponse(status_code=503, content={"detail": "Панель керування тимчасово недоступна (Redis)"})
+
     @app.get("/api/meta", response_model=None)
     def meta():
-        return {"seasons": list(SEASONS), "search_enabled": search is not None}
+        return {"seasons": list(SEASON_LABELS), "season_labels": SEASON_LABELS,
+                "search_enabled": c.search is not None, "monitor_enabled": c.monitor is not None}
 
     # Дизайнери
     @app.get("/api/designers", response_model=None)
     def list_designers(page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100)):
-        return designers.list(page, size)
+        return c.designers.list(page, size)
 
     @app.get("/api/designers/{designer_id}", response_model=None)
     def get_designer(designer_id: UUID):
-        return designers.get(designer_id)
+        return c.designers.get(designer_id)
 
     @app.post("/api/designers", status_code=201, response_model=None)
     def create_designer(dto: DesignerCreateDto):
-        return designers.create(dto)
+        return c.designers.create(dto)
 
     @app.put("/api/designers/{designer_id}", response_model=None)
     def update_designer(designer_id: UUID, dto: DesignerCreateDto):
-        return designers.update(designer_id, dto)
+        return c.designers.update(designer_id, dto)
 
     @app.delete("/api/designers/{designer_id}", status_code=204, response_model=None)
     def delete_designer(designer_id: UUID):
-        designers.delete(designer_id)
+        c.designers.delete(designer_id)
 
     # Бренди
     @app.get("/api/brands", response_model=None)
     def list_brands(page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100)):
-        return brands.list(page, size)
+        return c.brands.list(page, size)
 
     @app.get("/api/brands/{brand_id}", response_model=None)
     def get_brand(brand_id: UUID):
-        return brands.get(brand_id)
+        return c.brands.get(brand_id)
+
+    @app.get("/api/brands/{brand_id}/recommendations", response_model=None)
+    def brand_recommendations(brand_id: UUID):
+        return c.recommendations.for_brand(brand_id)
 
     @app.post("/api/brands", status_code=201, response_model=None)
     def create_brand(dto: BrandCreateDto):
-        return brands.create(dto)
+        return c.brands.create(dto)
 
     @app.put("/api/brands/{brand_id}", response_model=None)
     def update_brand(brand_id: UUID, dto: BrandCreateDto):
-        return brands.update(brand_id, dto)
+        return c.brands.update(brand_id, dto)
 
     @app.delete("/api/brands/{brand_id}", status_code=204, response_model=None)
     def delete_brand(brand_id: UUID):
-        brands.delete(brand_id)
+        c.brands.delete(brand_id)
 
     # Колекції та моделі одягу
     @app.get("/api/collections", response_model=None)
     def filter_collections(season: str | None = None, year: int | None = None,
                            style: str | None = None, page: int = Query(0, ge=0),
                            size: int = Query(20, ge=1, le=100)):
-        return collections.filter(season, year, style, page, size)
+        return c.collections.filter(season, year, style, page, size)
 
     @app.get("/api/collections/{collection_id}", response_model=None)
     def get_collection(collection_id: UUID):
-        return collections.get(collection_id)
+        return c.collections.get(collection_id)
 
     @app.post("/api/collections", status_code=201, response_model=None)
     def create_collection(dto: CollectionCreateDto):
-        return collections.create(dto)
+        return c.collections.create(dto)
 
     @app.put("/api/collections/{collection_id}", response_model=None)
     def update_collection(collection_id: UUID, dto: CollectionCreateDto):
-        return collections.update(collection_id, dto)
+        return c.collections.update(collection_id, dto)
 
     @app.delete("/api/collections/{collection_id}", status_code=204, response_model=None)
     def delete_collection(collection_id: UUID):
-        collections.delete(collection_id)
+        c.collections.delete(collection_id)
 
     @app.post("/api/collections/{collection_id}/garments", status_code=201, response_model=None)
     def add_garment(collection_id: UUID, dto: GarmentCreateDto):
-        return collections.add_garment(collection_id, dto)
+        return c.collections.add_garment(collection_id, dto)
 
     @app.delete("/api/collections/{collection_id}/garments/{garment_id}", status_code=204,
                 response_model=None)
     def delete_garment(collection_id: UUID, garment_id: UUID):
-        collections.delete_garment(collection_id, garment_id)
+        c.collections.delete_garment(collection_id, garment_id)
 
-    # Повнотекстовий пошук (Elasticsearch)
+    @app.get("/api/garments/{garment_id}", response_model=None)
+    def get_garment(garment_id: UUID):
+        return c.recommendations.garment(garment_id)
+
+    # Повнотекстовий пошук (Redis -> Elasticsearch)
     @app.get("/api/search", response_model=None)
-    def full_text_search(q: str, page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100),
+    def full_text_search(q: str = "", page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100),
                          type: list[str] | None = Query(None)):
-        if search is None:
+        if c.search is None:
             return JSONResponse(status_code=503, content={"detail": "Elasticsearch не підключено"})
-        return search.search(q, page, size, type)
+        return c.search.search(q, page, size, type)
 
     # Аналітика з усіх шардів (map-reduce)
     @app.get("/api/analytics/materials", response_model=None)
     def material_statistics():
-        return analytics.materials()
+        return c.analytics.materials()
 
     @app.get("/api/analytics/distribution", response_model=None)
     def shard_distribution():
-        return analytics.distribution()
+        return c.analytics.distribution()
+
+    # Панель керування: швидкості генератора і фонового читання, статистика
+    def monitor_or_503():
+        if c.monitor is None:
+            return JSONResponse(status_code=503, content={"detail": "Redis не підключено"})
+        return None
+
+    @app.get("/api/monitor/stats", response_model=None)
+    def monitor_stats():
+        return monitor_or_503() or c.monitor.stats()
+
+    @app.get("/api/monitor/rates", response_model=None)
+    def get_rates():
+        return monitor_or_503() or c.monitor.get_rates()
+
+    @app.put("/api/monitor/rates", response_model=None)
+    def set_rates(body: RatesRequest):
+        if (unavailable_response := monitor_or_503()) is not None:
+            return unavailable_response
+        try:
+            return c.monitor.set_rates(body.generator, body.reader)
+        except ValueError as error:
+            return JSONResponse(status_code=422, content={"detail": str(error)})
 
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

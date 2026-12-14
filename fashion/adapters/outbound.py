@@ -1,5 +1,7 @@
 # Вихідні адаптери
 import html
+import json
+import logging
 import threading
 import time
 from collections import defaultdict
@@ -7,22 +9,31 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, fields, replace
 from uuid import UUID
 
+import redis
 from elasticsearch import BadRequestError as EsBadRequestError
 from elasticsearch import Elasticsearch
 from elasticsearch import NotFoundError as EsNotFoundError
-from pymongo import ASCENDING, DESCENDING, HASHED, IndexModel, MongoClient
-from pymongo.errors import CollectionInvalid, OperationFailure
+from elasticsearch.helpers import bulk as es_bulk
+from neo4j import Driver as Neo4jDriver
+from neo4j import RoutingControl
+from neo4j.exceptions import ServiceUnavailable, SessionExpired
+from pymongo import ASCENDING, DESCENDING, HASHED, IndexModel, MongoClient, monitoring
+from pymongo.errors import BulkWriteError, CollectionInvalid, OperationFailure
 
 from fashion.application.dto import (
-    CollaborationDto, CollectionFilterDto, SearchHitDto, SearchRequestDto, SearchResultDto,
-    ShardDistributionDto, ShardMapResultDto,
+    BrandSimilarityDto, CollaborationDto, CollectionFilterDto, SearchHitDto, SearchLogEntryDto,
+    SearchRequestDto, SearchResultDto, ShardDistributionDto, ShardMapResultDto,
 )
+from fashion.application.errors import DependencyUnavailableError
 from fashion.application.ports_out import (
     BrandRepository, CacheRepository, CollectionRepository, DesignerRepository,
     GarmentRepository, RecommendationGraphRepository, RelationGraphRepository,
-    SearchIndexRepository, ShardQueryRepository,
+    SearchIndexRepository, SearchLogRepository, ShardQueryRepository, StorageStatsRepository,
+    WorkerControlRepository,
 )
 from fashion.domain.models import SEASONS, Brand, Collection, Designer, Garment
+
+DUPLICATE_KEY = 11000
 
 
 #MongoDB
@@ -57,6 +68,18 @@ class _MongoRepository:
     def create(self, entity):
         self._collection.insert_one(self._to_document(entity))
         return entity
+
+    def create_many(self, entities: list) -> int:
+        # ordered=False: mongos розсилає частини пакета на шарди паралельно, а дублікат _id
+        # (повтор пакета після збою) не зупиняє запис решти документів
+        try:
+            return len(self._collection.insert_many([self._to_document(e) for e in entities],
+                                                    ordered=False).inserted_ids)
+        except BulkWriteError as error:
+            if any(e.get("code") != DUPLICATE_KEY for e in error.details.get("writeErrors", [])) \
+                    or error.details.get("writeConcernErrors"):
+                raise
+            return error.details.get("nInserted", 0)
 
     def get_by_id(self, id: UUID):
         document = self._collection.find_one({"_id": id})
@@ -120,6 +143,10 @@ class MongoCollectionRepository(_MongoRepository, CollectionRepository):
         # designer_ids — масив: умова збігається, якщо дизайнер є серед його елементів
         return self._find({"designer_ids": designer_id})
 
+    def sample_ids(self, count: int) -> list[UUID]:
+        return [d["_id"] for d in self._collection.aggregate([{"$sample": {"size": count}},
+                                                              {"$project": {"_id": 1}}])]
+
 
 class MongoGarmentRepository(_MongoRepository, GarmentRepository):
     collection_name = "garments"
@@ -128,6 +155,47 @@ class MongoGarmentRepository(_MongoRepository, GarmentRepository):
 
     def find_by_collection_id(self, collection_id: UUID) -> list[Garment]:
         return self._find({"collection_id": collection_id})
+
+
+class MongoStorageStatsRepository(StorageStatsRepository):
+    """estimatedDocumentCount: лічильник з метаданих кожного шарду, без сканування документів."""
+    COLLECTIONS = ("designers", "brands", "collections", "garments")
+
+    def __init__(self, db):
+        self._db = db
+
+    def document_counts(self) -> dict[str, int]:
+        return {name: self._db[name].estimated_document_count() for name in self.COLLECTIONS}
+
+
+class MongoCommandLogger(monitoring.CommandListener):
+    """DEBUG-трасування: кожна команда MongoDB, вузол, що відповів, і час відповіді."""
+    def __init__(self):
+        self._log = logging.getLogger("fashion.db.mongo")
+        self._targets: dict[int, str] = {}   # request_id -> база.колекція (є лише в started)
+
+    def started(self, event):
+        target = event.command.get(event.command_name)
+        self._targets[event.request_id] = (f"{event.database_name}.{target}" if isinstance(target, str)
+                                           else event.database_name)
+
+    def succeeded(self, event):
+        host, port = event.connection_id
+        self._log.debug("%s %s -> %s:%s %.2f мс", event.command_name,
+                        self._targets.pop(event.request_id, event.database_name),
+                        host, port, event.duration_micros / 1000)
+
+    def failed(self, event):
+        host, port = event.connection_id
+        self._log.warning("%s %s -> %s:%s ПОМИЛКА за %.2f мс: %s", event.command_name,
+                          self._targets.pop(event.request_id, event.database_name), host, port,
+                          event.duration_micros / 1000, event.failure)
+
+
+def mongo_client(uri: str, **options) -> MongoClient:
+    """Клієнт MongoDB: UUID зберігаються як _id (standard), трасування — лише на рівні DEBUG."""
+    listeners = [MongoCommandLogger()] if logging.getLogger("fashion.db.mongo").isEnabledFor(logging.DEBUG) else []
+    return MongoClient(uri, uuidRepresentation="standard", event_listeners=listeners, **options)
 
 
 # Схема документів ($jsonSchema) та індекси MongoDB
@@ -252,9 +320,8 @@ class MongoShardQueryRepository(ShardQueryRepository):
                     shards = []
                     for shard in self._client.admin.command("listShards")["shards"]:
                         replica_set, hosts = shard["host"].split("/", 1)
-                        shard_client = MongoClient(f"mongodb://{hosts}/?replicaSet={replica_set}",
-                                                   uuidRepresentation="standard",
-                                                   serverSelectionTimeoutMS=10_000)
+                        shard_client = mongo_client(f"mongodb://{hosts}/?replicaSet={replica_set}",
+                                                    serverSelectionTimeoutMS=10_000)
                         shards.append((shard["_id"], hosts, shard_client))
                     self._shard_clients = shards
                 else:  # окремий mongod: увесь набір даних — один «шард»
@@ -303,17 +370,137 @@ def init_mongo_schema(db) -> None:
 
 
 #Neo4j
-class Neo4jRelationRepository(RelationGraphRepository):
-    def __init__(self, driver): ...
-    def link_designer_to_collection(self, designer_id: UUID, collection_id: UUID) -> None: ...  # :РОЗРОБИВ
-    def link_collection_to_brand(self, collection_id: UUID, brand_id: UUID) -> None: ...        # :ПРЕДСТАВЛЕНА_БРЕНДОМ
-    def find_collaborations(self, designer_id: UUID) -> list[CollaborationDto]: ...
-    def delete_node(self, entity_id: UUID) -> None: ...
+# Вузли зберігають лише id і поля, потрібні для обходу та підписів; повні картки — у MongoDB.
+NEO4J_SCHEMA = [
+    "CREATE CONSTRAINT designer_id IF NOT EXISTS FOR (d:Designer) REQUIRE d.id IS UNIQUE",
+    "CREATE CONSTRAINT brand_id IF NOT EXISTS FOR (b:Brand) REQUIRE b.id IS UNIQUE",
+    "CREATE CONSTRAINT collection_id IF NOT EXISTS FOR (c:Collection) REQUIRE c.id IS UNIQUE",
+    "CREATE INDEX brand_style IF NOT EXISTS FOR (b:Brand) ON (b.style_category)",
+]
+NEO4J_LABELS = {"designer": "Designer", "brand": "Brand", "collection": "Collection"}
+
+_SAVE_DESIGNERS = """
+UNWIND $rows AS row
+MERGE (d:Designer {id: row.id})
+SET d.name = row.name, d.style = row.style
+"""
+_SAVE_BRANDS = """
+UNWIND $rows AS row
+MERGE (b:Brand {id: row.id})
+SET b.name = row.name, b.style_category = row.style_category
+WITH b, row
+OPTIONAL MATCH (:Designer)-[old:ГОЛОВНИЙ_ДИЗАЙНЕР]->(b)
+DELETE old
+WITH DISTINCT b, row
+MERGE (h:Designer {id: row.head_designer_id})
+MERGE (h)-[:ГОЛОВНИЙ_ДИЗАЙНЕР]->(b)
+"""
+_SAVE_COLLECTIONS = """
+UNWIND $rows AS row
+MERGE (c:Collection {id: row.id})
+SET c.title = row.title, c.season = row.season, c.year = row.year
+WITH c, row
+OPTIONAL MATCH (c)-[old:ПРЕДСТАВЛЕНА_БРЕНДОМ]->(:Brand)
+DELETE old
+WITH DISTINCT c, row
+OPTIONAL MATCH (:Designer)-[old:РОЗРОБИВ]->(c)
+DELETE old
+WITH DISTINCT c, row
+MERGE (b:Brand {id: row.brand_id})
+MERGE (c)-[:ПРЕДСТАВЛЕНА_БРЕНДОМ]->(b)
+WITH c, row
+UNWIND row.designer_ids AS designer_id
+MERGE (d:Designer {id: designer_id})
+MERGE (d)-[:РОЗРОБИВ]->(c)
+"""
+# Колаборації: інші дизайнери, що працювали над тими самими колекціями
+_COLLABORATIONS = """
+MATCH (d:Designer {id: $id})-[:РОЗРОБИВ]->(c:Collection)<-[:РОЗРОБИВ]-(p:Designer)
+WHERE p <> d
+RETURN p.id AS partner_id, p.name AS partner_name, c.id AS collection_id,
+       c.title AS collection_title, c.year AS year
+ORDER BY c.year DESC, c.title, p.name
+LIMIT $limit
+"""
+# Схожі бренди: та сама стилістика і/або спільні дизайнери (бренд -> колекції -> дизайнери ->
+# їхні колекції -> інші бренди). Спершу бренди того ж стилю, далі — за кількістю спільних дизайнерів.
+_SIMILAR_BY_DESIGNERS = """
+MATCH (b:Brand {id: $id})<-[:ПРЕДСТАВЛЕНА_БРЕНДОМ]-(:Collection)<-[:РОЗРОБИВ]-(d:Designer)
+      -[:РОЗРОБИВ]->(:Collection)-[:ПРЕДСТАВЛЕНА_БРЕНДОМ]->(o:Brand)
+WHERE o <> b
+WITH b, o, count(DISTINCT d) AS shared
+RETURN o.id AS id, shared, o.style_category = b.style_category AS same_style
+ORDER BY same_style DESC, shared DESC, o.name
+LIMIT $limit
+"""
+_SIMILAR_BY_STYLE = """
+MATCH (b:Brand {id: $id})
+MATCH (o:Brand {style_category: b.style_category})
+WHERE o <> b AND NOT o.id IN $exclude
+RETURN o.id AS id, 0 AS shared, true AS same_style
+ORDER BY o.name
+LIMIT $limit
+"""
 
 
-class Neo4jRecommendationRepository(RecommendationGraphRepository):
-    def __init__(self, driver): ...
-    def find_similar_brand_ids(self, brand_id: UUID, limit: int = 5) -> list[UUID]: ...
+def init_neo4j_schema(driver: Neo4jDriver) -> None:
+    for statement in NEO4J_SCHEMA:
+        driver.execute_query(statement)
+
+
+class _Neo4jRepository:
+    def __init__(self, driver: Neo4jDriver):
+        self._driver = driver
+        self._log = logging.getLogger("fashion.db.neo4j")
+
+    def _query(self, name: str, cypher: str, write: bool = False, **params) -> list:
+        try:
+            records, summary, _ = self._driver.execute_query(
+                cypher, params, routing_=RoutingControl.WRITE if write else RoutingControl.READ)
+        except (ServiceUnavailable, SessionExpired) as error:
+            raise DependencyUnavailableError(f"Neo4j: {error}") from error
+        if self._log.isEnabledFor(logging.DEBUG):
+            self._log.debug("%s -> %s %d мс (перший рядок %d мс)", name, summary.server.address,
+                            (summary.result_available_after or 0) + (summary.result_consumed_after or 0),
+                            summary.result_available_after or 0)
+        return records
+
+
+class Neo4jRelationRepository(_Neo4jRepository, RelationGraphRepository):
+    def save_graph(self, designers: list[Designer], brands: list[Brand],
+                   collections: list[Collection]) -> None:
+        if designers:
+            self._query("save designers", _SAVE_DESIGNERS, write=True, rows=[
+                {"id": str(d.id), "name": d.name, "style": d.style} for d in designers])
+        if brands:
+            self._query("save brands", _SAVE_BRANDS, write=True, rows=[
+                {"id": str(b.id), "name": b.name, "style_category": b.style_category,
+                 "head_designer_id": str(b.head_designer_id)} for b in brands])
+        if collections:
+            self._query("save collections", _SAVE_COLLECTIONS, write=True, rows=[
+                {"id": str(c.id), "title": c.title, "season": c.season, "year": c.year,
+                 "brand_id": str(c.brand_id), "designer_ids": [str(i) for i in c.designer_ids]}
+                for c in collections])
+
+    def find_collaborations(self, designer_id: UUID, limit: int = 20) -> list[CollaborationDto]:
+        return [CollaborationDto(UUID(r["partner_id"]), r["partner_name"] or "", UUID(r["collection_id"]),
+                                 r["collection_title"] or "", r["year"] or 0)
+                for r in self._query("collaborations", _COLLABORATIONS, id=str(designer_id), limit=limit)]
+
+    def delete_node(self, entity_type: str, entity_id: UUID) -> None:
+        label = NEO4J_LABELS[entity_type]
+        self._query("delete node", f"MATCH (n:{label} {{id: $id}}) DETACH DELETE n", write=True,
+                    id=str(entity_id))
+
+
+class Neo4jRecommendationRepository(_Neo4jRepository, RecommendationGraphRepository):
+    def find_similar_brands(self, brand_id: UUID, limit: int = 5) -> list[BrandSimilarityDto]:
+        rows = self._query("similar brands (designers)", _SIMILAR_BY_DESIGNERS, id=str(brand_id),
+                           limit=limit)
+        if len(rows) < limit:  # доповнюємо брендами тієї ж стилістики
+            rows += self._query("similar brands (style)", _SIMILAR_BY_STYLE, id=str(brand_id),
+                                exclude=[r["id"] for r in rows], limit=limit - len(rows))
+        return [BrandSimilarityDto(UUID(r["id"]), r["shared"], bool(r["same_style"])) for r in rows]
 
 
 #Elasticsearch
@@ -348,17 +535,34 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
                 except EsBadRequestError:  # створив паралельний процес
                     pass
 
+    @staticmethod
+    def _highlight_query(request: SearchRequestDto) -> dict:
+        """Підсвічування без нечіткого пошуку: для кожного документа fuzzy-терміни розгорталися б
+        заново (p95 ~500 мс). Точні слова + префікси основ («вишивк*») дають p95 ~60 мс
+        і так само підсвічують інші відмінки."""
+        should = [{"multi_match": {"query": request.query, "fields": ES_SEARCH_FIELDS}}]
+        should += [{"multi_match": {"query": stem, "type": "phrase_prefix", "fields": ES_SEARCH_FIELDS,
+                                    "max_expansions": 20}}
+                   for stem in request.stems if len(stem) >= 4]
+        return {"bool": {"should": should}}
+
     def search(self, request: SearchRequestDto) -> SearchResultDto:
         indices = [ES_INDICES[t] for t in request.entity_types if t in ES_INDICES] or list(ES_MAPPINGS)
         response = self._es.search(
             index=",".join(indices),
+            # prefix_length=1: перша літера має збігтися — у рази менше варіантів для нечіткого пошуку
             query={"multi_match": {"query": request.query, "fields": ES_SEARCH_FIELDS,
-                                   "fuzziness": "AUTO"}},
+                                   "fuzziness": "AUTO", "prefix_length": 1, "max_expansions": 20}},
             highlight={"encoder": "html", "pre_tags": ["<mark>"], "post_tags": ["</mark>"],
                        "number_of_fragments": 2, "fragment_size": 160,
-                       "fields": {name: {} for name in ES_HIGHLIGHT_FIELDS}},
+                       "fields": {name: {} for name in ES_HIGHLIGHT_FIELDS},
+                       "highlight_query": self._highlight_query(request)},
             from_=request.page * request.size, size=request.size, track_total_hits=True,
         )
+        log = logging.getLogger("fashion.db.elasticsearch")
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("search %r -> %s:%s took %d мс, шардів %d", request.query, response.meta.node.host,
+                      response.meta.node.port, response["took"], response["_shards"]["total"])
         entity_types = {index: entity_type for entity_type, index in ES_INDICES.items()}
         hits = []
         for hit in response["hits"]["hits"]:
@@ -374,17 +578,35 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
             ))
         return SearchResultDto(total=response["hits"]["total"]["value"], hits=hits)
 
+    @staticmethod
+    def _collection_document(collection: Collection) -> dict:
+        return {"title": collection.title, "concept_description": collection.concept_description,
+                "press_release": collection.press_release, "season": collection.season,
+                "year": collection.year, "brand_id": str(collection.brand_id)}
+
+    @staticmethod
+    def _designer_document(designer: Designer) -> dict:
+        return {"name": designer.name, "biography": designer.biography, "style": designer.style}
+
     def index_collection(self, collection: Collection) -> None:
-        self._es.index(index="collections", id=str(collection.id), document={
-            "title": collection.title, "concept_description": collection.concept_description,
-            "press_release": collection.press_release, "season": collection.season,
-            "year": collection.year, "brand_id": str(collection.brand_id),
-        })
+        self._es.index(index="collections", id=str(collection.id),
+                       document=self._collection_document(collection))
 
     def index_designer(self, designer: Designer) -> None:
-        self._es.index(index="designers", id=str(designer.id), document={
-            "name": designer.name, "biography": designer.biography, "style": designer.style,
-        })
+        self._es.index(index="designers", id=str(designer.id),
+                       document=self._designer_document(designer))
+
+    def index_many(self, designers: list[Designer], collections: list[Collection]) -> None:
+        actions = [{"_index": "designers", "_id": str(d.id), "_source": self._designer_document(d)}
+                   for d in designers]
+        actions += [{"_index": "collections", "_id": str(c.id), "_source": self._collection_document(c)}
+                    for c in collections]
+        if actions:
+            es_bulk(self._es, actions)  # помилка будь-якого документа -> виняток -> повтор пакета
+
+    def refresh(self) -> None:
+        """Робить щойно проіндексовані документи видимими для пошуку (для тестів)."""
+        self._es.indices.refresh(index=",".join(ES_MAPPINGS))
 
     def delete_from_index(self, entity_type: str, entity_id: UUID) -> None:
         try:
@@ -394,8 +616,99 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
 
 
 #Redis
-class RedisCacheRepository(CacheRepository):
-    def __init__(self, client): ...
-    def get(self, key: str) -> object | None: ...
-    def put(self, key: str, value: object, ttl_seconds: int = 300) -> None: ...
-    def invalidate(self, prefix: str) -> None: ...
+def redis_client(url: str) -> redis.Redis:
+    # Короткі тайм-аути: недоступний кеш не має гальмувати пошук
+    return redis.Redis.from_url(url, decode_responses=True, socket_timeout=1.0,
+                                socket_connect_timeout=1.0, health_check_interval=30)
+
+
+class _RedisRepository:
+    def __init__(self, client: redis.Redis):
+        self._redis = client
+        self._log = logging.getLogger("fashion.db.redis")
+
+    def _timed(self, name: str, started: float) -> None:
+        if self._log.isEnabledFor(logging.DEBUG):
+            self._log.debug("%s -> %s %.2f мс", name,
+                            self._redis.connection_pool.connection_kwargs.get("host"),
+                            (time.perf_counter() - started) * 1000)
+
+
+class RedisCacheRepository(_RedisRepository, CacheRepository):
+    """Кеш не критичний: якщо Redis недоступний, get повертає промах, put нічого не робить."""
+    def get(self, key: str) -> dict | None:
+        started = time.perf_counter()
+        try:
+            raw = self._redis.get(key)
+        except redis.RedisError as error:
+            self._log.warning("Redis недоступний, кеш пропущено: %s", error)
+            return None
+        self._timed(f"GET {key} ({'hit' if raw else 'miss'})", started)
+        return json.loads(raw) if raw else None
+
+    def put(self, key: str, value: dict, ttl_seconds: int = 60) -> None:
+        started = time.perf_counter()
+        try:
+            self._redis.set(key, json.dumps(value, ensure_ascii=False, default=str), ex=ttl_seconds)
+        except redis.RedisError as error:
+            self._log.warning("Redis недоступний, результат не закешовано: %s", error)
+            return
+        self._timed(f"SET {key}", started)
+
+    def invalidate(self, prefix: str) -> None:
+        try:
+            keys = list(self._redis.scan_iter(match=f"{prefix}*", count=1000))
+            for start in range(0, len(keys), 500):
+                self._redis.unlink(*keys[start:start + 500])
+        except redis.RedisError as error:
+            self._log.warning("Redis недоступний, кеш не скинуто (застаріє за TTL): %s", error)
+
+
+class RedisSearchLogRepository(_RedisRepository, SearchLogRepository):
+    KEY = "stats:searches"
+    KEEP = 100
+
+    def record(self, entry: SearchLogEntryDto) -> None:
+        try:
+            self._redis.pipeline().lpush(self.KEY, json.dumps(asdict(entry), ensure_ascii=False)) \
+                .ltrim(self.KEY, 0, self.KEEP - 1).execute()
+        except redis.RedisError as error:
+            self._log.warning("Статистику пошуку не записано: %s", error)
+
+    def recent(self, limit: int = 20) -> list[SearchLogEntryDto]:
+        try:
+            rows = self._redis.lrange(self.KEY, 0, limit - 1)
+        except redis.RedisError as error:
+            self._log.warning("Статистика пошуку недоступна: %s", error)
+            return []
+        return [SearchLogEntryDto(**json.loads(row)) for row in rows]
+
+
+class RedisWorkerControlRepository(_RedisRepository, WorkerControlRepository):
+    """control:<воркер>:rate — цільова швидкість; stats:<воркер> — лічильники (HINCRBY);
+    stats:<воркер>:latency — останні 1000 затримок, мс."""
+    LATENCY_KEEP = 1000
+
+    def get_rate(self, worker: str) -> float | None:
+        value = self._redis.get(f"control:{worker}:rate")
+        return float(value) if value is not None else None
+
+    def set_rate(self, worker: str, rate: float) -> None:
+        self._redis.set(f"control:{worker}:rate", rate)
+
+    def add_counters(self, worker: str, values: dict[str, int]) -> None:
+        pipeline = self._redis.pipeline()
+        for name, value in values.items():
+            pipeline.hincrby(f"stats:{worker}", name, value)
+        pipeline.execute()
+
+    def counters(self, worker: str) -> dict[str, int]:
+        return {k: int(v) for k, v in self._redis.hgetall(f"stats:{worker}").items()}
+
+    def add_latencies(self, worker: str, values_ms: list[float]) -> None:
+        key = f"stats:{worker}:latency"
+        self._redis.pipeline().lpush(key, *[round(v, 3) for v in values_ms]) \
+            .ltrim(key, 0, self.LATENCY_KEEP - 1).execute()
+
+    def latencies(self, worker: str) -> list[float]:
+        return [float(v) for v in self._redis.lrange(f"stats:{worker}:latency", 0, -1)]

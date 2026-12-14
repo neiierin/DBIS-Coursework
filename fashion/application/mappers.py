@@ -18,6 +18,11 @@ class DesignerMapper:
     def to_entity(dto: d.DesignerCreateDto, id: UUID | None = None) -> m.Designer:
         return m.Designer(id=id or uuid4(), **asdict(dto))
 
+    @staticmethod
+    def from_dto(dto: d.DesignerDto) -> m.Designer:
+        """DTO з уже призначеним id (пакетний запис генератора)."""
+        return m.Designer(**asdict(dto))
+
 #BrandMapper
 class BrandMapper:
     @staticmethod
@@ -27,6 +32,10 @@ class BrandMapper:
     @staticmethod
     def to_entity(dto: d.BrandCreateDto, id: UUID | None = None) -> m.Brand:
         return m.Brand(id=id or uuid4(), **asdict(dto))
+
+    @staticmethod
+    def from_dto(dto: d.BrandDto) -> m.Brand:
+        return m.Brand(**asdict(dto))
 
 #CollectionMapper
 class CollectionMapper:
@@ -38,6 +47,10 @@ class CollectionMapper:
     def to_entity(dto: d.CollectionCreateDto, id: UUID | None = None) -> m.Collection:
         return m.Collection(id=id or uuid4(), **asdict(dto))
 
+    @staticmethod
+    def from_dto(dto: d.CollectionDto) -> m.Collection:
+        return m.Collection(**asdict(dto))
+
 #GarmentMapper
 class GarmentMapper:
     @staticmethod
@@ -47,3 +60,7 @@ class GarmentMapper:
     @staticmethod
     def to_entity(dto: d.GarmentCreateDto, id: UUID | None = None) -> m.Garment:
         return m.Garment(id=id or uuid4(), **asdict(dto))
+
+    @staticmethod
+    def from_dto(dto: d.GarmentDto) -> m.Garment:
+        return m.Garment(**asdict(dto))

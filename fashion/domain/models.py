@@ -2,8 +2,14 @@
 from dataclasses import dataclass, field
 from uuid import UUID
 
-# Сезони колекцій: SS — весна-літо, FW — осінь-зима, Resort — круїзна, Pre-Fall — передосіння
-SEASONS = ("SS", "FW", "Resort", "Pre-Fall")
+# Сезони колекцій: у БД зберігається код, у текстах і в UI — українська назва
+SEASON_LABELS = {
+    "SS": "весна-літо",
+    "FW": "осінь-зима",
+    "Resort": "круїзна",
+    "Pre-Fall": "передосіння",
+}
+SEASONS = tuple(SEASON_LABELS)
 
 # Designer
 @dataclass

@@ -1,28 +1,41 @@
-"""Логи у stdout (docker logs) і у файл у каталозі LOG_DIR (у Docker змонтовано в ./logs)."""
+"""Логування з конфігураційного файлу (logging.config.dictConfig).
+
+    LOG_CONFIG=fashion/config/logging.json        INFO: записи, пошукові запити та їхній статус (типово)
+    LOG_CONFIG=fashion/config/logging.debug.json  DEBUG: кожен запит до БД, вузол і час відповіді
+    LOG_LEVEL=ERROR|WARNING|INFO|DEBUG            швидко перевизначити рівень логерів fashion.*
+
+Логи йдуть у stdout (docker logs) і у файл LOG_DIR/<команда>.log (у Docker змонтовано в ./logs).
+"""
+import json
 import logging
+import logging.config
 import os
-import sys
+import socket
 from pathlib import Path
+
+DEFAULT_CONFIG = Path(__file__).parent / "config" / "logging.json"
+
+
+class HostnameFilter(logging.Filter):
+    """Додає до запису ім'я хоста: у Docker це id контейнера, тож у спільному файлі видно джерело."""
+    hostname = socket.gethostname()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.hostname = self.hostname
+        return True
 
 
 def setup_logging(log_dir: Path, file_name: str = "app.log") -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / file_name
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(hostname)s] %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout),
-                  logging.FileHandler(log_file, encoding="utf-8")],
-    )
-    logging.getLogger("elastic_transport").setLevel(logging.WARNING)  # без рядка на кожен HTTP-запит
-    # Ім'я хоста = id контейнера: у файлі видно, з якого запуску рядок.
-    hostname = os.uname().nodename if hasattr(os, "uname") else os.getenv("COMPUTERNAME", "local")
-    old_factory = logging.getLogRecordFactory()
-
-    def factory(*args, **kwargs):
-        record = old_factory(*args, **kwargs)
-        record.hostname = hostname
-        return record
-
-    logging.setLogRecordFactory(factory)
+    config_path = Path(os.getenv("LOG_CONFIG") or DEFAULT_CONFIG)
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for handler in config.get("handlers", {}).values():
+        if "filename" in handler:
+            handler["filename"] = handler["filename"].replace("{log_file}", str(log_file))
+    if level := os.getenv("LOG_LEVEL", "").upper():
+        for name in ("fashion", "fashion.db"):
+            config.setdefault("loggers", {}).setdefault(name, {})["level"] = level
+    logging.config.dictConfig(config)
+    logging.getLogger("fashion.logging").debug("Конфігурація логів: %s", config_path)
     return log_file

@@ -1,16 +1,18 @@
 # Вхідні адаптери
 import logging
 import random
+import threading
 import time
 from collections import Counter
-from uuid import UUID
+from concurrent.futures import ThreadPoolExecutor
+from uuid import UUID, uuid4
 
 from fashion.application.dto import *  # noqa: F401,F403
 from fashion.application.ports_in import (
     AnalyticsUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
-    RecommendationUseCase, SearchUseCase,
+    MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
-from fashion.domain.models import SEASONS
+from fashion.domain.models import SEASON_LABELS, SEASONS
 
 
 #REST-контролери
@@ -108,80 +110,235 @@ class AnalyticsController:
 
 
 class RecommendationController:
-    def __init__(self, facade: RecommendationUseCase): ...
-    def for_brand(self, brand_id: UUID) -> RecommendationDto: ...         # GET /api/recommendations/brand/{id}
-    def for_collection(self, collection_id: UUID) -> RecommendationDto: ...
+    def __init__(self, facade: RecommendationUseCase):
+        self._facade = facade
+
+    def for_brand(self, brand_id: UUID) -> RecommendationDto:               # GET /api/brands/{id}/recommendations
+        return self._facade.recommend_for_brand(brand_id)
+
+    def garment(self, garment_id: UUID) -> GarmentDetailsDto:               # GET /api/garments/{id}
+        return self._facade.garment_card(garment_id)
+
+
+class MonitorController:
+    def __init__(self, facade: MonitoringUseCase):
+        self._facade = facade
+
+    def stats(self) -> MonitorStatsDto:                                     # GET /api/monitor/stats
+        return self._facade.stats()
+
+    def get_rates(self) -> WorkerRatesDto:                                  # GET /api/monitor/rates
+        return self._facade.get_rates()
+
+    def set_rates(self, generator: float | None, reader: float | None) -> WorkerRatesDto:
+        return self._facade.set_rates(generator, reader)                    # PUT /api/monitor/rates
 
 
 #Генератор даних
 _FIRST_NAMES = ["Олена", "Андрій", "Марта", "Іван", "Софія", "Тарас", "Ірина", "Богдан", "Анна",
-                "Максим", "Дарина", "Остап", "Ліна", "Назар", "Вероніка", "Роман"]
+                "Максим", "Дарина", "Остап", "Ліна", "Назар", "Вероніка", "Роман", "Христина",
+                "Данило", "Уляна", "Ярослав", "Зоряна", "Мирон"]
 _LAST_NAMES = ["Коваль", "Мельник", "Бондар", "Ткачук", "Шевчук", "Кравець", "Олійник", "Лисенко",
-               "Гончар", "Савчук", "Литвин", "Мороз", "Руденко", "Ярош"]
+               "Гончар", "Савчук", "Литвин", "Мороз", "Руденко", "Ярош", "Кушнір", "Захарченко",
+               "Павлюк", "Гнатюк"]
 _STYLES = ["мінімалізм", "авангард", "стрітвір", "класика", "бохо", "романтичний", "спортивний",
            "гранж", "футуризм", "етно", "екостиль", "преп"]
 _SCHOOLS = ["КНУТД", "Central Saint Martins", "Королівська академія мистецтв в Антверпені",
             "Istituto Marangoni", "Parsons School of Design", "Львівська національна академія мистецтв"]
-_CITIES = ["Києві", "Львові", "Харкові", "Одесі", "Парижі", "Мілані", "Лондоні", "Антверпені", "Токіо"]
+_CITIES = ["Києві", "Львові", "Харкові", "Одесі", "Парижі", "Мілані", "Лондоні", "Антверпені", "Токіо",
+           "Копенгагені"]
+_SHOWS = ["Ukrainian Fashion Week", "Paris Fashion Week", "Milan Fashion Week", "London Fashion Week",
+          "Copenhagen Fashion Week", "Lviv Fashion Week"]
 _THEMES = ["пам'ять про дім", "міська ніч", "морське узбережжя", "архітектура модернізму",
            "народна вишивка", "космос", "тиша гір", "індустріальна спадщина", "сад після дощу",
-           "цифровий світ"]
+           "цифровий світ", "степ на світанку", "бабусина скриня", "вінтажний кінематограф",
+           "карпатський фольклор"]
 _PALETTES = ["пісочна", "чорно-біла", "пастельна", "землиста", "неонова", "монохромна синя",
-             "теплі осінні відтінки", "холодна сіра"]
+             "теплі осінні відтінки", "холодна сіра", "оливково-рожева"]
+_TECHNIQUES = ["ручна вишивка", "плісирування", "деконструкція крою", "печворк", "лазерна перфорація",
+               "натуральне фарбування", "ткацтво на верстаті", "апсайклінг вінтажних тканин"]
+_SILHOUETTES = ["оверсайз", "приталений силует", "А-силует", "багатошаровість", "чіткі плечі",
+                "вільні драпування"]
+_AWARDS = ["Fashion Scout Ukraine", "LVMH Prize (півфінал)", "Best Young Designer UFW",
+           "Woolmark Prize (номінація)", "Vogue Ukraine Talents"]
 _BRAND_PREFIXES = ["Atelier", "Maison", "Studio", "House of", "Casa", "Bureau"]
 _BRAND_WORDS = ["Lumen", "Verba", "Nord", "Siver", "Kalyna", "Sol", "Ora", "Tysa", "Zoria", "Vesna",
-                "Polyn", "Dnipro", "Mlyn", "Hata"]
+                "Polyn", "Dnipro", "Mlyn", "Hata", "Ruta", "Bereh", "Iskra", "Lada"]
 _TITLE_ADJECTIVES = ["Тихий", "Північний", "Світлий", "Нічний", "Земний", "Срібний", "Вільний",
-                     "Кам'яний", "Морський", "Ранковий"]
+                     "Кам'яний", "Морський", "Ранковий", "Лляний", "Степовий", "Оксамитовий",
+                     "Туманний", "Золотий", "Міський", "Дикий", "Прозорий", "Глибокий", "Теплий",
+                     "Весняний", "Гірський", "Сонячний", "Останній"]
 _TITLE_NOUNS = ["горизонт", "сад", "берег", "вітер", "дім", "ритм", "пейзаж", "простір", "слід",
-                "світанок"]
+                "світанок", "орнамент", "силует", "сон", "острів", "маршрут", "архів", "кадр",
+                "вогонь", "лабіринт", "сезон", "шепіт", "ландшафт", "контур", "спогад"]
+_TITLE_TAILS = ["", "", "", "після дощу", "у місті", "на світанку", "№ 2", "№ 3", "без кордонів",
+                "з минулого", "над морем", "на півночі", "у русі", "вдома", "серед степу", "і тиша"]
 _GARMENT_TYPES = ["сукня", "пальто", "жакет", "штани", "спідниця", "сорочка", "светр", "тренч",
                   "джинси", "топ", "куртка", "костюм"]
-_GARMENT_NAMES = ["Аврора", "Ліра", "Мрія", "Віра", "Злата", "Ніка", "Яра", "Дана", "Орест", "Світ"]
+_GARMENT_NAMES = ["Аврора", "Ліра", "Мрія", "Віра", "Злата", "Ніка", "Яра", "Дана", "Орест", "Світ",
+                  "Мавка", "Леля"]
 _MATERIALS = ["бавовна", "льон", "вовна", "шовк", "кашемір", "денім", "шкіра", "віскоза",
               "перероблений поліестер", "мохер"]
 
 log = logging.getLogger("fashion.generator")
 
 
-class DataGenerator:
-    """Генерує правдоподібні дані й записує їх через GenerationUseCase.
+class _Recent:
+    """Кільцевий буфер останніх id: генератор посилається лише на нещодавні сутності,
+    тож пам'ять не росте навіть за години роботи на 5000 записів/с."""
+    def __init__(self, size: int = 20_000):
+        self._items: list = []
+        self._size = size
+        self._next = 0
 
-    Бренд посилається на вже створеного дизайнера, колекція — на бренд і дизайнерів,
-    модель одягу — на колекцію, тому спершу створюється по одній сутності кожного типу,
-    а далі тип обирається випадково з вагами WEIGHTS.
+    def add(self, item) -> None:
+        if len(self._items) < self._size:
+            self._items.append(item)
+        else:
+            self._items[self._next] = item
+            self._next = (self._next + 1) % self._size
+
+    def choice(self, r: random.Random):
+        return self._items[r.randrange(len(self._items))]
+
+    def sample(self, r: random.Random, k: int) -> list:
+        return [self._items[i] for i in r.sample(range(len(self._items)), k)]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+class DataGenerator:
+    """Генерує правдоподібні дані за темою «Модні бренди та дизайнери» і пише їх пакетами.
+
+    Швидкість (записів/с) — або фіксована (CLI `generate --rate`), або читається щопівсекунди
+    з панелі керування (`generator`, через WorkerUseCase -> Redis), тож її можна міняти з UI
+    від 10 до 5000 без перезапуску. Пакет, який не вдалося записати, повторюється до успіху:
+    id призначаються тут, запис ідемпотентний, дані не губляться і не дублюються.
     """
     WEIGHTS = {"designer": 0.10, "brand": 0.05, "collection": 0.25, "garment": 0.60}
+    TICK_SECONDS = 0.1
+    MAX_BATCH = 2000
+    UNLIMITED_BATCH = 500
+    CONTROL_POLL_SECONDS = 0.5
+    REPORT_SECONDS = 1.0
 
     def __init__(self, facade: GenerationUseCase, rate_per_second: float = 5.0,
-                 seed: int | None = None):
+                 seed: int | None = None, workers: WorkerUseCase | None = None):
         self._facade = facade
         self._rate = rate_per_second
+        self._workers = workers
         self._random = random.Random(seed)
-        self._designer_ids: list[UUID] = []
-        self._brands: dict[UUID, str] = {}
-        self._collection_ids: list[UUID] = []
+        self._designer_ids = _Recent()
+        self._brands = _Recent()          # (id, назва)
+        self._collection_ids = _Recent()
         self.created: Counter[str] = Counter()
+        self._unreported: Counter[str] = Counter()
 
-    def run(self, count: int | None = None) -> None:
-        """Генерує count записів (None — без обмеження) з частотою rate_per_second."""
-        delay = 1 / self._rate if self._rate > 0 else 0
-        started = time.monotonic()
-        log.info("Генерація: %s записів, %s записів/с",
-                 count if count is not None else "∞", self._rate or "без обмеження")
-        generated = 0
+    # --- цикл генерації ---
+    def run(self, count: int | None = None, controlled: bool = False,
+            stop: threading.Event | None = None) -> int:
+        """count=None — без обмеження. controlled=True — швидкість з панелі керування,
+        0 = пауза; інакше rate_per_second, 0 = без затримки."""
+        stop = stop or threading.Event()
+        rate = self._current_rate(controlled)
+        log.info("Генерація: %s записів, швидкість %s", count if count is not None else "∞",
+                 "з панелі керування" if controlled else (f"{rate}/с" if rate else "без обмеження"))
+        generated, produced = 0, 0
+        window_start = last_poll = last_report = started = time.monotonic()
         try:
-            while count is None or generated < count:
-                getattr(self, f"generate_{self._next_kind()}")()
-                generated += 1
-                if generated % 100 == 0:
+            while not stop.is_set() and (count is None or generated < count):
+                now = time.monotonic()
+                if controlled and now - last_poll >= self.CONTROL_POLL_SECONDS:
+                    last_poll = now
+                    new_rate = self._current_rate(controlled, rate)
+                    if new_rate != rate:
+                        log.info("Швидкість генератора: %s -> %s записів/с", rate, new_rate)
+                        rate, window_start, produced = new_rate, now, 0
+                if now - last_report >= self.REPORT_SECONDS:
+                    last_report = now
+                    self._report()
+
+                if controlled and rate <= 0:          # пауза
+                    stop.wait(self.CONTROL_POLL_SECONDS)
+                    continue
+                if rate <= 0:                         # без обмеження
+                    n = self.UNLIMITED_BATCH
+                else:
+                    due = rate * (now - window_start) - produced
+                    if due < 1:
+                        stop.wait(min(self.TICK_SECONDS, (1 - due) / rate))
+                        continue
+                    n = min(int(due), self.MAX_BATCH)
+                if count is not None:
+                    n = min(n, count - generated)
+
+                batch = self._build_batch(n)
+                if not self._save_with_retry(batch, stop):
+                    break
+                generated += n
+                produced += n
+                if generated // 1000 != (generated - n) // 1000:
                     log.info("Згенеровано %d: %s", generated, dict(self.created))
-                if delay:
-                    time.sleep(delay)
+                # Відстаємо більш ніж на секунду (БД не встигає) — не наздоганяємо сплеском
+                if rate > 0 and rate * (time.monotonic() - window_start) - produced > rate:
+                    window_start, produced = time.monotonic(), 0
         finally:
+            self._report()
             elapsed = time.monotonic() - started
-            log.info("Генерацію завершено: %d записів за %.1f с (%s)",
-                     generated, elapsed, dict(self.created))
+            log.info("Генерацію завершено: %d записів за %.1f с (%s)", generated, elapsed,
+                     dict(self.created))
+        return generated
+
+    def _current_rate(self, controlled: bool, fallback: float | None = None) -> float:
+        if not controlled:
+            return self._rate
+        try:
+            rate = self._workers.target_rate("generator") if self._workers else None
+        except Exception as error:  # noqa: BLE001 — Redis недоступний: лишаємо попередню швидкість
+            log.warning("Швидкість з панелі керування недоступна: %s", error)
+            return fallback if fallback is not None else 0.0
+        if rate is None:
+            return fallback if fallback is not None else self._rate
+        return rate
+
+    def _save_with_retry(self, batch: GenerationBatchDto, stop: threading.Event) -> bool:
+        delay, attempt = 0.5, 0
+        while True:
+            try:
+                self._facade.save_batch(batch)
+                self._unreported["generated"] += batch.size()
+                self._unreported["batches"] += 1
+                if attempt:
+                    log.info("Пакет із %d записів записано з %d-ї спроби", batch.size(), attempt + 1)
+                return True
+            except Exception as error:  # noqa: BLE001 — збій будь-якої БД: пакет не губимо
+                attempt += 1
+                if attempt == 1:
+                    self._unreported["failed"] += batch.size()
+                log.error("Пакет із %d записів не записано (спроба %d): %s. Повтор через %.1f с",
+                          batch.size(), attempt, error, delay)
+                self._report()
+                if stop.wait(delay):
+                    log.warning("Зупинка під час повтору: пакет із %d записів не записано", batch.size())
+                    return False
+                delay = min(delay * 2, 10.0)
+
+    def _report(self) -> None:
+        if not self._workers or not self._unreported:
+            return
+        try:
+            self._workers.report("generator", dict(self._unreported))
+            self._unreported.clear()
+        except Exception as error:  # noqa: BLE001 — статистика не важливіша за запис
+            log.warning("Статистику генератора не передано: %s", error)
+
+    # --- побудова пакета ---
+    def _build_batch(self, n: int) -> GenerationBatchDto:
+        batch = GenerationBatchDto()
+        for _ in range(n):
+            getattr(self, f"_generate_{self._next_kind()}")(batch)
+        return batch
 
     def _next_kind(self) -> str:
         if not self._designer_ids:
@@ -193,61 +350,205 @@ class DataGenerator:
         kinds, weights = zip(*self.WEIGHTS.items())
         return self._random.choices(kinds, weights)[0]
 
-    def generate_designer(self) -> None:
+    def _generate_designer(self, batch: GenerationBatchDto) -> None:
         r = self._random
         name = f"{r.choice(_FIRST_NAMES)} {r.choice(_LAST_NAMES)}"
         style = r.choice(_STYLES)
-        biography = (f"{name}. Стиль: {style}. Освіта: {r.choice(_SCHOOLS)}. "
-                     f"Студія у {r.choice(_CITIES)}. Ключова тема робіт — {r.choice(_THEMES)}.")
-        designer = self._facade.save_designer(DesignerCreateDto(name=name, biography=biography,
-                                                                 style=style))
-        self._designer_ids.append(designer.id)
+        biography = (
+            f"{name} — дизайнер(ка) у стилі «{style}». Навчання: {r.choice(_SCHOOLS)}. "
+            f"Власна студія у {r.choice(_CITIES)} з {r.randint(2005, 2024)} року. "
+            f"Ключова тема робіт — {r.choice(_THEMES)}; улюблена техніка — {r.choice(_TECHNIQUES)}. "
+            f"Покази на {r.choice(_SHOWS)}, відзнака {r.choice(_AWARDS)}."
+        )
+        designer = DesignerDto(id=uuid4(), name=name, biography=biography, style=style)
+        batch.designers.append(designer)
+        self._designer_ids.add(designer.id)
         self.created["designer"] += 1
-        log.debug("designer %s %s", designer.id, name)
 
-    def generate_brand(self) -> None:
+    def _generate_brand(self, batch: GenerationBatchDto) -> None:
         r = self._random
-        brand = self._facade.save_brand(BrandCreateDto(
-            name=f"{r.choice(_BRAND_PREFIXES)} {r.choice(_BRAND_WORDS)}",
-            head_designer_id=r.choice(self._designer_ids),
-            style_category=r.choice(_STYLES),
-        ))
-        self._brands[brand.id] = brand.name
+        brand = BrandDto(id=uuid4(), name=f"{r.choice(_BRAND_PREFIXES)} {r.choice(_BRAND_WORDS)}",
+                         head_designer_id=self._designer_ids.choice(r),
+                         style_category=r.choice(_STYLES))
+        batch.brands.append(brand)
+        self._brands.add((brand.id, brand.name))
         self.created["brand"] += 1
-        log.debug("brand %s %s", brand.id, brand.name)
 
-    def generate_collection(self) -> None:
+    def _generate_collection(self, batch: GenerationBatchDto) -> None:
         r = self._random
-        brand_id = r.choice(list(self._brands))
-        title = f"{r.choice(_TITLE_ADJECTIVES)} {r.choice(_TITLE_NOUNS)}"
+        brand_id, brand_name = self._brands.choice(r)
+        title = f"{r.choice(_TITLE_ADJECTIVES)} {r.choice(_TITLE_NOUNS)} {r.choice(_TITLE_TAILS)}".strip()
         season, year = r.choice(SEASONS), r.randint(2015, 2026)
         theme, style = r.choice(_THEMES), r.choice(_STYLES)
         materials = r.sample(_MATERIALS, 2)
-        designer_ids = r.sample(self._designer_ids, r.randint(1, min(3, len(self._designer_ids))))
-        collection = self._facade.save_collection(CollectionCreateDto(
-            title=title, season=season, year=year,
-            concept_description=(f"Колекція «{title}» досліджує тему «{theme}» через стиль «{style}». "
-                                 f"Основні матеріали — {materials[0]} і {materials[1]}, "
-                                 f"палітра — {r.choice(_PALETTES)}."),
-            press_release=(f"{self._brands[brand_id]} представляє колекцію «{title}» сезону "
-                           f"{season} {year}. Над колекцією працювали дизайнери: "
-                           f"{len(designer_ids)}."),
-            video_url=f"https://video.example.com/collections/{r.getrandbits(48):012x}",
-            brand_id=brand_id,
-            designer_ids=designer_ids,
-        ))
-        self._collection_ids.append(collection.id)
+        designer_ids = self._designer_ids.sample(r, r.randint(1, min(3, len(self._designer_ids))))
+        concept = (
+            f"Колекція «{title}» досліджує тему «{theme}» через стиль «{style}». "
+            f"Основні матеріали — {materials[0]} і {materials[1]}, палітра — {r.choice(_PALETTES)}. "
+            f"Силует: {r.choice(_SILHOUETTES)}; техніка: {r.choice(_TECHNIQUES)}."
+        )
+        press_release = (
+            f"{brand_name} представляє колекцію «{title}» сезону {SEASON_LABELS[season]} {year} "
+            f"на {r.choice(_SHOWS)}. Над колекцією працювали дизайнери: {len(designer_ids)}. "
+            f"Покази відбулися в {r.choice(_CITIES)}."
+        )
+        collection = CollectionDto(
+            id=uuid4(), title=title, season=season, year=year, concept_description=concept,
+            press_release=press_release,
+            video_url=f"https://video.example.com/shows/{r.getrandbits(48):012x}",
+            brand_id=brand_id, designer_ids=designer_ids,
+        )
+        batch.collections.append(collection)
+        self._collection_ids.add(collection.id)
         self.created["collection"] += 1
-        log.debug("collection %s %s", collection.id, title)
 
-    def generate_garment(self) -> None:
+    def _generate_garment(self, batch: GenerationBatchDto) -> None:
         r = self._random
         garment_type = r.choice(_GARMENT_TYPES)
-        garment = self._facade.save_garment(GarmentCreateDto(
-            collection_id=r.choice(self._collection_ids),
-            type=garment_type,
+        batch.garments.append(GarmentDto(
+            id=uuid4(), collection_id=self._collection_ids.choice(r), type=garment_type,
             name=f"{garment_type.capitalize()} «{r.choice(_GARMENT_NAMES)}»",
             material=r.choice(_MATERIALS),
         ))
         self.created["garment"] += 1
-        log.debug("garment %s %s", garment.id, garment.name)
+
+
+#Фонове («тіньове») читання
+class ShadowReader:
+    """Імітує відвідувачів: відкриває картки колекцій (MongoDB) і брендів (MongoDB + Neo4j)
+    з частотою, яку задає панель керування. Повтори не перевищують ~10% (вимога — до 20%):
+    нові id беруться випадковою вибіркою з БД, повтор — з уже прочитаних у цьому раунді."""
+    TICK_SECONDS = 0.05
+    CONTROL_POLL_SECONDS = 0.5
+    REPORT_SECONDS = 1.0
+    REPEAT_PROBABILITY = 0.10
+    MAX_REPEAT_SHARE = 0.20
+    BRAND_SHARE = 0.3
+    SAMPLE_SIZE = 500
+
+    def __init__(self, collections: CollectionUseCase, brands: BrandUseCase, workers: WorkerUseCase,
+                 threads: int = 16, seed: int | None = None):
+        self._collections = collections
+        self._brands = brands
+        self._workers = workers
+        self._threads = threads
+        self._random = random.Random(seed)
+        self._lock = threading.Lock()
+        self._fresh: list[UUID] = []
+        self._seen: list[UUID] = []
+        self._seen_set: set[UUID] = set()
+        self._brand_ids: list[UUID] = []
+        self._counters: Counter[str] = Counter()
+        self._latencies: list[float] = []
+        self._in_flight = 0
+        self._log = logging.getLogger("fashion.reader")
+
+    def run(self, stop: threading.Event | None = None) -> None:
+        stop = stop or threading.Event()
+        pool = ThreadPoolExecutor(max_workers=self._threads, thread_name_prefix="reader")
+        rate, done = 0.0, 0
+        window_start = last_poll = last_report = time.monotonic() - self.CONTROL_POLL_SECONDS
+        self._log.info("Фоновий читач запущено (%d потоків)", self._threads)
+        try:
+            while not stop.is_set():
+                now = time.monotonic()
+                if now - last_poll >= self.CONTROL_POLL_SECONDS:
+                    last_poll = now
+                    new_rate = self._target_rate(rate)
+                    if new_rate != rate:
+                        self._log.info("Швидкість читання: %s -> %s читань/с", rate, new_rate)
+                        rate, window_start, done = new_rate, now, 0
+                if now - last_report >= self.REPORT_SECONDS:
+                    last_report = now
+                    self._report()
+                if rate <= 0:
+                    stop.wait(self.CONTROL_POLL_SECONDS)
+                    continue
+                due = int(rate * (now - window_start)) - done
+                if due <= 0:
+                    stop.wait(self.TICK_SECONDS)
+                    continue
+                for _ in range(due):
+                    with self._lock:
+                        if self._in_flight >= self._threads * 4:   # БД не встигає — не накопичуємо черги
+                            self._counters["skipped"] += 1
+                            continue
+                        self._in_flight += 1
+                    pool.submit(self._read_one)
+                done += due
+                if due > rate:  # відставання більше секунди — скидаємо вікно
+                    window_start, done = time.monotonic(), 0
+        finally:
+            pool.shutdown(wait=True)
+            self._report()
+            self._log.info("Фоновий читач зупинено")
+
+    def _target_rate(self, fallback: float) -> float:
+        try:
+            rate = self._workers.target_rate("reader")
+        except Exception as error:  # noqa: BLE001
+            self._log.warning("Швидкість читання з панелі керування недоступна: %s", error)
+            return fallback
+        return rate or 0.0
+
+    def _next_id(self) -> tuple[UUID | None, bool]:
+        with self._lock:
+            reads = self._counters["reads"]
+            can_repeat = self._seen and (self._counters["repeats"] + 1) / (reads + 1) <= self.MAX_REPEAT_SHARE
+            if can_repeat and self._random.random() < self.REPEAT_PROBABILITY:
+                return self._random.choice(self._seen), True
+            if not self._fresh:
+                sample = self._collections.sample_collection_ids(self.SAMPLE_SIZE)
+                self._fresh = [i for i in sample if i not in self._seen_set]
+                if not self._fresh and sample:   # усе вже прочитано — новий раунд
+                    self._seen.clear()
+                    self._seen_set.clear()
+                    self._fresh = sample
+            if not self._fresh:
+                return None, False
+            collection_id = self._fresh.pop()
+            self._seen.append(collection_id)
+            self._seen_set.add(collection_id)
+            return collection_id, False
+
+    def _read_one(self) -> None:
+        started = time.perf_counter()
+        try:
+            if self._brand_ids and self._random.random() < self.BRAND_SHARE:
+                with self._lock:
+                    brand_id = self._random.choice(self._brand_ids)
+                self._brands.get_brand(brand_id)            # MongoDB + граф Neo4j
+                repeat = False
+            else:
+                collection_id, repeat = self._next_id()
+                if collection_id is None:
+                    return
+                card = self._collections.get_collection(collection_id)  # MongoDB (кілька шардів)
+                with self._lock:
+                    if len(self._brand_ids) < 5000:
+                        self._brand_ids.append(card.brand.id)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            with self._lock:
+                self._counters["reads"] += 1
+                self._counters["repeats"] += int(repeat)
+                self._latencies.append(elapsed_ms)
+        except Exception as error:  # noqa: BLE001 — помилка читання рахується, читач працює далі
+            with self._lock:
+                self._counters["errors"] += 1
+            self._log.warning("Помилка читання: %s", error)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
+    def _report(self) -> None:
+        with self._lock:
+            counters, latencies = dict(self._counters), self._latencies
+            self._counters, self._latencies = Counter(), []
+        if not counters and not latencies:
+            return
+        try:
+            self._workers.report("reader", counters, latencies)
+        except Exception as error:  # noqa: BLE001
+            self._log.warning("Статистику читача не передано: %s", error)
+            with self._lock:
+                self._counters.update(counters)

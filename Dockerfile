@@ -12,6 +12,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY fashion ./fashion
+COPY tests ./tests
 
 # Логи пишуться в /app/logs; docker-compose.yml монтує цей каталог на комп'ютер (./logs)
 CMD ["python", "-m", "fashion.docker_demo"]
