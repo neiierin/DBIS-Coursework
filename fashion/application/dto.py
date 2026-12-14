@@ -52,10 +52,11 @@ class BrandDto:
 
 @dataclass
 class BrandDetailsDto:
-    """Картка бренду: бренд -> головний дизайнер -> його колаборації."""
+    """Картка бренду: бренд -> головний дизайнер -> його колаборації; колекції бренду."""
     brand: BrandDto
     head_designer: DesignerDto
     collaborations: list[CollaborationDto] = field(default_factory=list)
+    collections: list["CollectionDto"] = field(default_factory=list)
 
 
 #Collection / Garment
@@ -140,6 +141,54 @@ class SearchHitDto:
 class SearchResultDto:
     total: int
     hits: list[SearchHitDto] = field(default_factory=list)
+
+
+#Шарди та map-reduce
+@dataclass
+class ShardMapResultDto:
+    """Результат map-фази на одному шарді: локально згруповані лічильники."""
+    shard: str
+    host: str
+    counts: dict[str, dict[str, int]]  # матеріал -> тип -> кількість
+    documents: int
+    elapsed_ms: float
+
+
+@dataclass
+class ShardSummaryDto:
+    shard: str
+    host: str
+    documents: int
+    groups: int
+    elapsed_ms: float
+
+
+@dataclass
+class MaterialStatDto:
+    material: str
+    total: int
+    by_shard: dict[str, int]
+    top_type: str
+    top_type_count: int
+
+
+@dataclass
+class MapReduceResultDto:
+    query: str
+    total_documents: int
+    rows: list[MaterialStatDto]
+    shards: list[ShardSummaryDto]
+    map_ms: float
+    reduce_ms: float
+    router_ms: float
+    router_check_ok: bool
+
+
+@dataclass
+class ShardDistributionDto:
+    shard: str
+    host: str
+    counts: dict[str, int]  # колекція MongoDB -> кількість документів на шарді
 
 
 @dataclass

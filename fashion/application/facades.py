@@ -2,34 +2,70 @@ from uuid import UUID
 
 from fashion.application.dto import *  # noqa: F401,F403
 from fashion.application.ports_in import (
-    BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
+    AnalyticsUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
     RecommendationUseCase, SearchUseCase,
 )
 from fashion.application.services import (
     BrandInformationService, BrandRecommendationService, CollaborationService,
     CollectionInformationService, DataGenerationService, DesignerInformationService,
-    FullTextSearchService, GarmentInformationService, SearchCacheService,
+    FullTextSearchService, GarmentInformationService, SearchCacheService, ShardMapReduceService,
 )
 
 
 class DesignerFacade(DesignerUseCase):
     def __init__(self, information: DesignerInformationService,
-                 collaboration: CollaborationService): ...
-    def create_designer(self, dto: DesignerCreateDto) -> DesignerDto: ...
-    def get_designer(self, designer_id: UUID) -> DesignerDetailsDto: ...
-    def list_designers(self, page: int, size: int) -> list[DesignerDto]: ...
-    def update_designer(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto: ...
-    def delete_designer(self, designer_id: UUID) -> None: ...
+                 collaboration: CollaborationService):
+        self._information = information
+        self._collaboration = collaboration
+
+    def create_designer(self, dto: DesignerCreateDto) -> DesignerDto:
+        return self._information.create(dto)
+
+    def get_designer(self, designer_id: UUID) -> DesignerDetailsDto:
+        return DesignerDetailsDto(
+            designer=self._information.get_by_id(designer_id),
+            collections=self._collaboration.get_collections(designer_id),
+            collaborations=self._collaboration.get_collaborations(designer_id),
+        )
+
+    def list_designers(self, page: int, size: int) -> list[DesignerDto]:
+        return self._information.get_all(page, size)
+
+    def update_designer(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto:
+        return self._information.update(designer_id, dto)
+
+    def delete_designer(self, designer_id: UUID) -> None:
+        self._information.delete(designer_id)
 
 
 class BrandFacade(BrandUseCase):
     def __init__(self, information: BrandInformationService,
-                 collaboration: CollaborationService): ...
-    def create_brand(self, dto: BrandCreateDto) -> BrandDto: ...
-    def get_brand(self, brand_id: UUID) -> BrandDetailsDto: ...   
-    def list_brands(self, page: int, size: int) -> list[BrandDto]: ...
-    def update_brand(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto: ...
-    def delete_brand(self, brand_id: UUID) -> None: ...
+                 collaboration: CollaborationService,
+                 collections: CollectionInformationService):
+        self._information = information
+        self._collaboration = collaboration
+        self._collections = collections
+
+    def create_brand(self, dto: BrandCreateDto) -> BrandDto:
+        return self._information.create(dto)
+
+    def get_brand(self, brand_id: UUID) -> BrandDetailsDto:
+        brand = self._information.get_by_id(brand_id)
+        return BrandDetailsDto(
+            brand=brand,
+            head_designer=self._collaboration.get_head_designer(brand.head_designer_id),
+            collaborations=self._collaboration.get_collaborations(brand.head_designer_id),
+            collections=self._collections.get_by_brand(brand_id),
+        )
+
+    def list_brands(self, page: int, size: int) -> list[BrandDto]:
+        return self._information.get_all(page, size)
+
+    def update_brand(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto:
+        return self._information.update(brand_id, dto)
+
+    def delete_brand(self, brand_id: UUID) -> None:
+        self._information.delete(brand_id)
 
 
 class CollectionFacade(CollectionUseCase):
@@ -74,8 +110,30 @@ class CollectionFacade(CollectionUseCase):
 
 
 class SearchFacade(SearchUseCase):
-    def __init__(self, search: FullTextSearchService, cache: SearchCacheService): ...
-    def search(self, request: SearchRequestDto) -> SearchResultDto: ...
+    def __init__(self, search: FullTextSearchService, cache: SearchCacheService | None = None):
+        self._search = search
+        self._cache = cache  # None, доки Redis не підключено
+
+    def search(self, request: SearchRequestDto) -> SearchResultDto:
+        if self._cache:
+            cached = self._cache.get_cached(request)
+            if cached is not None:
+                return cached
+        result = self._search.search(request)
+        if self._cache:
+            self._cache.put_cached(request, result)
+        return result
+
+
+class AnalyticsFacade(AnalyticsUseCase):
+    def __init__(self, map_reduce: ShardMapReduceService):
+        self._map_reduce = map_reduce
+
+    def garment_material_statistics(self) -> MapReduceResultDto:
+        return self._map_reduce.garment_material_statistics()
+
+    def shard_distribution(self) -> list[ShardDistributionDto]:
+        return self._map_reduce.shard_distribution()
 
 
 class RecommendationFacade(RecommendationUseCase):

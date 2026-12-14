@@ -14,6 +14,7 @@ def setup_logging(log_dir: Path, file_name: str = "app.log") -> Path:
         handlers=[logging.StreamHandler(sys.stdout),
                   logging.FileHandler(log_file, encoding="utf-8")],
     )
+    logging.getLogger("elastic_transport").setLevel(logging.WARNING)  # без рядка на кожен HTTP-запит
     # Ім'я хоста = id контейнера: у файлі видно, з якого запуску рядок.
     hostname = os.uname().nodename if hasattr(os, "uname") else os.getenv("COMPUTERNAME", "local")
     old_factory = logging.getLogRecordFactory()

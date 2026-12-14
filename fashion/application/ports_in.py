@@ -59,6 +59,14 @@ class RecommendationUseCase(ABC):
     def recommend_for_collection(self, collection_id: UUID) -> RecommendationDto: ...
 
 
+class AnalyticsUseCase(ABC):
+    """Аналітичні запити, що збирають дані з усіх шардів."""
+    @abstractmethod
+    def garment_material_statistics(self) -> MapReduceResultDto: ...
+    @abstractmethod
+    def shard_distribution(self) -> list[ShardDistributionDto]: ...
+
+
 class GenerationUseCase(ABC):
     """Запис даних від генератора."""
     @abstractmethod

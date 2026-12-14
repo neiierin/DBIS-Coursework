@@ -1,52 +1,156 @@
-# Локальне середовище: застосунок + MongoDB.
-# Запуск:   docker compose up --build
-# Зупинка:  docker compose down      (дані MongoDB лишаються в томі mongo-data, логи - у ./logs)
+# Середовище: шардований кластер MongoDB (config-сервер, 3 шарди, mongos) + Elasticsearch + вебзастосунок.
+#
+#   docker compose up -d                       кластер, Elasticsearch, веб на http://localhost:8000
+#   docker compose run --rm generator          генератор даних (GENERATOR_COUNT записів)
+#   docker compose run --rm tools python -m fashion.main queries     усі запити до MongoDB
+#   docker compose run --rm tools python -m fashion.main benchmark   запис: 1 шард проти 3
+#   docker compose run --rm tools python -m fashion.main reindex     перебудова індексу Elasticsearch
+#   docker compose --profile demo up demo      перевірка Docker з розділу 2 звіту
+#   docker compose down                        зупинити (дані лишаються в томах, логи - у ./logs)
+
+x-mongo-healthcheck: &mongo-healthcheck
+  test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+  interval: 5s
+  timeout: 5s
+  retries: 24
+
+x-app: &app
+  build: .
+  image: fashion-app:dev
+  environment: &app-env
+    MONGO_URI: mongodb://mongos:27017
+    MONGO_DB: fashion
+    ES_URL: http://elasticsearch:9200
+    LOG_DIR: /app/logs
+  volumes:
+    - ./logs:/app/logs
+  depends_on: &app-depends
+    mongo-cluster-init:
+      condition: service_completed_successfully
+    elasticsearch:
+      condition: service_healthy
+
 services:
-  mongo:
+  # ---------- MongoDB: шардований кластер ----------
+  cfg:
     image: mongo:7
-    container_name: fashion-mongo
-    ports:
-      - "27017:27017"          # щоб застосунок можна було запускати й локально, поза контейнером
+    container_name: fashion-cfg
+    command: ["mongod", "--configsvr", "--replSet", "cfgrs", "--port", "27017", "--bind_ip_all"]
     volumes:
-      - mongo-data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
+      - cfg-data:/data/configdb
+    healthcheck: *mongo-healthcheck
 
-  app:
-    build: .
-    image: fashion-app:dev
-    container_name: fashion-app
-    environment:
-      MONGO_URI: mongodb://mongo:27017   # "mongo" - ім'я сервісу в мережі compose
-      MONGO_DB: fashion
-      LOG_DIR: /app/logs
+  shard1:
+    image: mongo:7
+    container_name: fashion-shard1
+    command: ["mongod", "--shardsvr", "--replSet", "shard1rs", "--port", "27017", "--bind_ip_all"]
     volumes:
-      - ./logs:/app/logs                 # логи пишуться на комп'ютер і переживають видалення контейнера
+      - shard1-data:/data/db
+    healthcheck: *mongo-healthcheck
+
+  shard2:
+    image: mongo:7
+    container_name: fashion-shard2
+    command: ["mongod", "--shardsvr", "--replSet", "shard2rs", "--port", "27017", "--bind_ip_all"]
+    volumes:
+      - shard2-data:/data/db
+    healthcheck: *mongo-healthcheck
+
+  shard3:
+    image: mongo:7
+    container_name: fashion-shard3
+    command: ["mongod", "--shardsvr", "--replSet", "shard3rs", "--port", "27017", "--bind_ip_all"]
+    volumes:
+      - shard3-data:/data/db
+    healthcheck: *mongo-healthcheck
+
+  mongo-rs-init:
+    image: mongo:7
+    container_name: fashion-mongo-rs-init
+    command: ["mongosh", "--nodb", "--quiet", "/scripts/init-replicasets.js"]
+    volumes:
+      - ./docker/mongo:/scripts:ro
     depends_on:
-      mongo:
-        condition: service_healthy
+      cfg: { condition: service_healthy }
+      shard1: { condition: service_healthy }
+      shard2: { condition: service_healthy }
+      shard3: { condition: service_healthy }
 
-  # Генератор даних -> MongoDB. Кількість і частота - GENERATOR_COUNT (0 = без обмеження), GENERATOR_RATE.
-  # Запити до MongoDB на згенерованих даних: docker compose run --rm generator python -m fashion.main queries
+  mongos:
+    image: mongo:7
+    container_name: fashion-mongos
+    command: ["mongos", "--configdb", "cfgrs/cfg:27017", "--port", "27017", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    healthcheck: *mongo-healthcheck
+    depends_on:
+      mongo-rs-init: { condition: service_completed_successfully }
+
+  mongo-cluster-init:
+    image: mongo:7
+    container_name: fashion-mongo-cluster-init
+    command: ["mongosh", "--host", "mongos:27017", "--quiet", "/scripts/init-cluster.js"]
+    volumes:
+      - ./docker/mongo:/scripts:ro
+    depends_on:
+      mongos: { condition: service_healthy }
+
+  # ---------- Elasticsearch: повнотекстовий пошук ----------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    container_name: fashion-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"   # лише для локальної розробки
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+
+  # ---------- Застосунок ----------
+  web:
+    <<: *app
+    container_name: fashion-web
+    command: ["python", "-m", "fashion.main", "serve"]
+    ports:
+      - "8000:8000"
+
   generator:
-    build: .
-    image: fashion-app:dev
+    <<: *app
     container_name: fashion-generator
     command: ["python", "-m", "fashion.main", "generate"]
     environment:
-      MONGO_URI: mongodb://mongo:27017
-      MONGO_DB: fashion
-      LOG_DIR: /app/logs
-      GENERATOR_COUNT: "1000"
-      GENERATOR_RATE: "50"
-    volumes:
-      - ./logs:/app/logs
+      <<: *app-env
+      GENERATOR_COUNT: "2000"
+      GENERATOR_RATE: "0"        # 0 - без затримки між записами
+    profiles: ["tools"]
+
+  tools:
+    <<: *app
+    command: ["python", "-m", "fashion.main", "queries"]
+    profiles: ["tools"]
+
+  demo:                           # перевірка Docker з розділу 2 звіту
+    <<: *app
+    container_name: fashion-demo
+    command: ["python", "-m", "fashion.docker_demo"]
+    environment:
+      <<: *app-env
+      MONGO_DB: docker_demo
     depends_on:
-      mongo:
-        condition: service_healthy
+      mongo-cluster-init:
+        condition: service_completed_successfully
+    profiles: ["demo"]
 
 volumes:
-  mongo-data:
+  cfg-data:
+  shard1-data:
+  shard2-data:
+  shard3-data:
+  es-data:

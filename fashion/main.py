@@ -1,9 +1,13 @@
 """Composition root і командний рядок.
 
-    python -m fashion.main generate [--count N] [--rate R] [--seed S]   генератор даних -> MongoDB
+    python -m fashion.main serve                                        вебінтерфейс і REST API (:8000)
+    python -m fashion.main generate [--count N] [--rate R] [--seed S]   генератор даних -> MongoDB + Elasticsearch
     python -m fashion.main queries                                      усі запити до MongoDB на живих даних
+    python -m fashion.main reindex                                      перебудувати індекс Elasticsearch з MongoDB
+    python -m fashion.main benchmark [--docs N]                         запис: один шард проти трьох
 
-Налаштування — змінні оточення MONGO_URI, MONGO_DB, LOG_DIR, GENERATOR_COUNT, GENERATOR_RATE.
+Налаштування — змінні оточення MONGO_URI, MONGO_DB, ES_URL (порожня — без Elasticsearch), LOG_DIR,
+GENERATOR_COUNT, GENERATOR_RATE.
 """
 import argparse
 import logging
@@ -12,20 +16,28 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from elasticsearch import Elasticsearch
 from pymongo import MongoClient
 from pymongo.database import Database
 
-from fashion.adapters.inbound import DataGenerator
+from fashion.adapters.inbound import (
+    AnalyticsController, BrandController, CollectionController, DataGenerator,
+    DesignerController, SearchController,
+)
 from fashion.adapters.outbound import (
-    MongoBrandRepository, MongoCollectionRepository, MongoDesignerRepository,
-    MongoGarmentRepository, init_mongo_schema,
+    ElasticsearchSearchRepository, MongoBrandRepository, MongoCollectionRepository,
+    MongoDesignerRepository, MongoGarmentRepository, MongoShardQueryRepository,
+    init_mongo_schema, init_mongo_sharding,
 )
 from fashion.application.dto import BrandCreateDto, CollectionFilterDto, DesignerCreateDto
 from fashion.application.errors import IntegrityViolationError, NotFoundError
-from fashion.application.facades import CollectionFacade, GenerationFacade
+from fashion.application.facades import (
+    AnalyticsFacade, BrandFacade, CollectionFacade, DesignerFacade, GenerationFacade, SearchFacade,
+)
 from fashion.application.services import (
-    BrandInformationService, CollectionInformationService, DataGenerationService,
-    DesignerInformationService, GarmentInformationService,
+    BrandInformationService, CollaborationService, CollectionInformationService,
+    DataGenerationService, DesignerInformationService, FullTextSearchService,
+    GarmentInformationService, ShardMapReduceService,
 )
 from fashion.logging_setup import setup_logging
 
@@ -36,53 +48,97 @@ log = logging.getLogger("fashion.main")
 class Application:
     client: MongoClient
     db: Database
+    sharded: bool
     designer_repository: MongoDesignerRepository
     brand_repository: MongoBrandRepository
     collection_repository: MongoCollectionRepository
     garment_repository: MongoGarmentRepository
+    search_index: ElasticsearchSearchRepository | None
     designers: DesignerInformationService
     brands: BrandInformationService
     collections: CollectionInformationService
     garments: GarmentInformationService
     collection_facade: CollectionFacade
-    generation_facade: GenerationFacade
     generator: DataGenerator
+    designer_controller: DesignerController
+    brand_controller: BrandController
+    collection_controller: CollectionController
+    search_controller: SearchController | None
+    analytics_controller: AnalyticsController
 
 
-def build_application(mongo_uri: str, db_name: str, rate_per_second: float = 5.0,
-                      seed: int | None = None) -> Application:
+def build_application(mongo_uri: str, db_name: str, es_url: str | None = None,
+                      rate_per_second: float = 5.0, seed: int | None = None) -> Application:
     """1) клієнти БД -> 2) адаптери-репозиторії -> 3) сервіси -> 4) фасади -> 5) контролери.
 
-    Зараз підключено лише MongoDB; Neo4j, Elasticsearch, Redis і REST-контролери — наступні етапи.
+    Підключено MongoDB (окремий вузол або шардований кластер через mongos) та Elasticsearch;
+    Neo4j і Redis — наступні етапи.
     """
     # 1) клієнти БД
     client = MongoClient(mongo_uri, uuidRepresentation="standard", serverSelectionTimeoutMS=30_000)
     db = client[db_name]
     init_mongo_schema(db)
+    sharded = init_mongo_sharding(client, db_name)
+    es_client = Elasticsearch(es_url, request_timeout=30) if es_url else None
 
     # 2) адаптери-репозиторії
     designer_repo = MongoDesignerRepository(db)
     brand_repo = MongoBrandRepository(db)
     collection_repo = MongoCollectionRepository(db)
     garment_repo = MongoGarmentRepository(db)
+    shard_repo = MongoShardQueryRepository(client, db_name)
+    search_index = ElasticsearchSearchRepository(es_client) if es_client else None
 
     # 3) сервіси
-    designers = DesignerInformationService(designer_repo, brand_repo, collection_repo)
+    designers = DesignerInformationService(designer_repo, brand_repo, collection_repo, search_index)
     brands = BrandInformationService(brand_repo, designer_repo, collection_repo)
-    collections = CollectionInformationService(collection_repo, brand_repo, designer_repo)
+    collections = CollectionInformationService(collection_repo, brand_repo, designer_repo, search_index)
     garments = GarmentInformationService(garment_repo, collection_repo)
-    generation = DataGenerationService(designer_repo, brand_repo, collection_repo, garment_repo)
+    collaboration = CollaborationService(designer_repo, collection_repo)
+    generation = DataGenerationService(designer_repo, brand_repo, collection_repo, garment_repo,
+                                       search_index=search_index)
+    map_reduce = ShardMapReduceService(shard_repo)
+    full_text = FullTextSearchService(search_index) if search_index else None
 
     # 4) фасади
+    designer_facade = DesignerFacade(designers, collaboration)
+    brand_facade = BrandFacade(brands, collaboration, collections)
     collection_facade = CollectionFacade(collections, garments, brands, designers)
+    search_facade = SearchFacade(full_text) if full_text else None
+    analytics_facade = AnalyticsFacade(map_reduce)
     generation_facade = GenerationFacade(generation)
 
     # 5) вхідні адаптери
-    generator = DataGenerator(generation_facade, rate_per_second, seed)
+    return Application(
+        client=client, db=db, sharded=sharded,
+        designer_repository=designer_repo, brand_repository=brand_repo,
+        collection_repository=collection_repo, garment_repository=garment_repo,
+        search_index=search_index,
+        designers=designers, brands=brands, collections=collections, garments=garments,
+        collection_facade=collection_facade,
+        generator=DataGenerator(generation_facade, rate_per_second, seed),
+        designer_controller=DesignerController(designer_facade),
+        brand_controller=BrandController(brand_facade),
+        collection_controller=CollectionController(collection_facade),
+        search_controller=SearchController(search_facade) if search_facade else None,
+        analytics_controller=AnalyticsController(analytics_facade),
+    )
 
-    return Application(client, db, designer_repo, brand_repo, collection_repo, garment_repo,
-                       designers, brands, collections, garments, collection_facade,
-                       generation_facade, generator)
+
+def reindex(app: Application) -> None:
+    """Перебудовує індекс Elasticsearch з MongoDB — джерела істини (розділ 4 звіту)."""
+    if app.search_index is None:
+        log.error("ES_URL не задано — Elasticsearch не підключено")
+        return
+    for name, repository, index in (("designers", app.designer_repository, app.search_index.index_designer),
+                                    ("collections", app.collection_repository, app.search_index.index_collection)):
+        page, total = 0, 0
+        while batch := repository.get_all(page=page, size=500):
+            for entity in batch:
+                index(entity)
+            total += len(batch)
+            page += 1
+        log.info("Проіндексовано %s: %d", name, total)
 
 
 def run_queries(app: Application) -> None:
@@ -161,21 +217,43 @@ def main(argv: list[str] | None = None) -> int:
                           help="записів за секунду; 0 — без затримки")
     generate.add_argument("--seed", type=int, default=None)
     commands.add_parser("queries", help="виконати всі запити до MongoDB і вивести результат")
+    commands.add_parser("reindex", help="перебудувати індекс Elasticsearch з MongoDB")
+    serve = commands.add_parser("serve", help="вебінтерфейс і REST API")
+    serve.add_argument("--host", default="0.0.0.0")
+    serve.add_argument("--port", type=int, default=8000)
+    benchmark = commands.add_parser("benchmark", help="швидкість запису: один шард проти трьох")
+    benchmark.add_argument("--docs", type=int, default=20_000, help="документів на прогін (пакетний режим)")
+    benchmark.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args(argv)
 
     setup_logging(Path(os.getenv("LOG_DIR", "logs")), f"{args.command}.log")
     mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
     db_name = os.getenv("MONGO_DB", "fashion")
-    log.info("MongoDB: %s, база: %s", mongo_uri, db_name)
+    es_url = os.getenv("ES_URL") or None
+    log.info("MongoDB: %s, база: %s, Elasticsearch: %s", mongo_uri, db_name, es_url or "вимкнено")
 
-    app = build_application(mongo_uri, db_name,
+    if args.command == "benchmark":
+        from fashion.benchmark import run_benchmark
+        run_benchmark(mongo_uri, Path(os.getenv("LOG_DIR", "logs")), args.docs, args.repeats)
+        return 0
+
+    app = build_application(mongo_uri, db_name, es_url,
                             rate_per_second=getattr(args, "rate", 5.0),
                             seed=getattr(args, "seed", None))
+    log.info("Шардований кластер: %s", "так" if app.sharded else "ні (окремий mongod)")
     try:
         if args.command == "generate":
             app.generator.run(args.count or None)
-        else:
+        elif args.command == "queries":
             run_queries(app)
+        elif args.command == "reindex":
+            reindex(app)
+        elif args.command == "serve":
+            import uvicorn
+            from fashion.adapters.web import create_app
+            web = create_app(app.designer_controller, app.brand_controller, app.collection_controller,
+                             app.search_controller, app.analytics_controller)
+            uvicorn.run(web, host=args.host, port=args.port, log_config=None)
     except KeyboardInterrupt:
         log.info("Зупинено користувачем")
     finally:

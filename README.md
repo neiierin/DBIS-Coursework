@@ -8,9 +8,12 @@ Mariia Pavliuk/Adelina Khytrenko/Kadina Diana
 ## Запуск у Docker
 
 ```
-docker compose up --build   # застосунок + MongoDB; лог пишеться в ./logs/app.log
-docker compose down         # видалити контейнери (логи й дані MongoDB лишаються)
-
-docker compose up generator                                        # генератор: 1000 записів у MongoDB
-docker compose run --rm generator python -m fashion.main queries   # усі запити до MongoDB
+docker compose up -d --build                                      # шардований кластер MongoDB, Elasticsearch, веб
+                                                                  # UI: http://localhost:8000, API: http://localhost:8000/docs
+docker compose run --rm generator                                 # генератор: 2000 записів у MongoDB та Elasticsearch
+docker compose run --rm tools python -m fashion.main queries      # усі запити до MongoDB
+docker compose run --rm tools python -m fashion.main benchmark    # запис: 1 шард проти 3
+docker compose run --rm tools python -m fashion.main reindex      # перебудова індексу Elasticsearch
+docker compose --profile demo run --rm demo                       # перевірка Docker (етап 6)
+docker compose down                                               # зупинити (дані в томах, логи в ./logs)
 ```

@@ -6,6 +6,7 @@ from uuid import UUID
 from fashion.domain.models import Brand, Collection, Designer, Garment
 from fashion.application.dto import (
     CollectionFilterDto, CollaborationDto, SearchRequestDto, SearchResultDto,
+    ShardDistributionDto, ShardMapResultDto,
 )
 
 T = TypeVar("T")
@@ -53,6 +54,18 @@ class CollectionRepository(CrudRepository[Collection], ABC):
 class GarmentRepository(CrudRepository[Garment], ABC):
     @abstractmethod
     def find_by_collection_id(self, collection_id: UUID) -> list[Garment]: ...
+
+
+#MongoDB: запити безпосередньо до шардів
+class ShardQueryRepository(ABC):
+    """Map-фаза виконується на кожному шарді окремо; reduce — у прикладному сервісі."""
+    @abstractmethod
+    def map_garment_materials(self) -> list[ShardMapResultDto]: ...
+    @abstractmethod
+    def aggregate_garment_materials_via_router(self) -> dict[str, int]:
+        """Той самий підсумок однією агрегацією через mongos — для перевірки reduce."""
+    @abstractmethod
+    def document_distribution(self) -> list[ShardDistributionDto]: ...
 
 
 #Neo4j
