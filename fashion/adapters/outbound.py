@@ -1,6 +1,9 @@
 # Вихідні адаптери
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
 from uuid import UUID
+
+from pymongo import ASCENDING, DESCENDING, IndexModel
+from pymongo.errors import CollectionInvalid
 
 from fashion.application.dto import (
     CollaborationDto, CollectionFilterDto, SearchRequestDto, SearchResultDto,
@@ -10,77 +13,188 @@ from fashion.application.ports_out import (
     GarmentRepository, RecommendationGraphRepository, RelationGraphRepository,
     SearchIndexRepository,
 )
-from fashion.domain.models import Brand, Collection, Designer, Garment
+from fashion.domain.models import SEASONS, Brand, Collection, Designer, Garment
 
 
 #MongoDB
 # Клієнт MongoDB треба створювати з uuidRepresentation="standard", щоб UUID зберігались як _id.
-class MongoDesignerRepository(DesignerRepository):
+class _MongoRepository:
+    """Спільна реалізація CrudRepository для MongoDB.
+
+    _id документа = UUID сутності; решта полів документа збігається з полями dataclass-сутності.
+    """
+    collection_name: str
+    entity_type: type
+    default_sort: list[tuple[str, int]]
+
     def __init__(self, db):
-        self._collection = db["designers"]
+        self._collection = db[self.collection_name]
 
-    @staticmethod
-    def _to_document(entity: Designer) -> dict:
-        return {"_id": entity.id, "name": entity.name,
-                "biography": entity.biography, "style": entity.style}
+    def _to_document(self, entity) -> dict:
+        document = asdict(entity)
+        document["_id"] = document.pop("id")
+        return document
 
-    @staticmethod
-    def _to_entity(document: dict) -> Designer:
-        return Designer(id=document["_id"], name=document["name"],
-                        biography=document["biography"], style=document["style"])
+    def _to_entity(self, document: dict):
+        values = {f.name: document[f.name] for f in fields(self.entity_type) if f.name != "id"}
+        return self.entity_type(id=document["_id"], **values)
 
-    def create(self, entity: Designer) -> Designer:
+    def _find(self, query: dict, page: int = 0, size: int | None = None) -> list:
+        cursor = self._collection.find(query).sort(self.default_sort)
+        if size:
+            cursor = cursor.skip(page * size).limit(size)
+        return [self._to_entity(document) for document in cursor]
+
+    def create(self, entity):
         self._collection.insert_one(self._to_document(entity))
         return entity
 
-    def get_by_id(self, id: UUID) -> Designer | None:
+    def get_by_id(self, id: UUID):
         document = self._collection.find_one({"_id": id})
         return self._to_entity(document) if document else None
 
-    def get_all(self, page: int = 0, size: int = 20) -> list[Designer]:
-        cursor = self._collection.find().sort("name").skip(page * size).limit(size)
-        return [self._to_entity(d) for d in cursor]
+    def get_by_ids(self, ids: list[UUID]) -> list:
+        return self._find({"_id": {"$in": list(ids)}})
 
-    def update(self, id: UUID, entity: Designer) -> Designer:
+    def get_all(self, page: int = 0, size: int = 20) -> list:
+        return self._find({}, page, size)
+
+    def update(self, id: UUID, entity):
         updated = replace(entity, id=id)
         result = self._collection.replace_one({"_id": id}, self._to_document(updated))
         if result.matched_count == 0:
-            raise LookupError(f"Designer {id} not found")
+            raise LookupError(f"{self.entity_type.__name__} {id} not found")
         return updated
 
     def delete(self, id: UUID) -> None:
         self._collection.delete_one({"_id": id})
 
 
-class MongoBrandRepository(BrandRepository):
-    def __init__(self, db): ...
-    def create(self, entity: Brand) -> Brand: ...
-    def get_by_id(self, id: UUID) -> Brand | None: ...
-    def get_all(self, page: int = 0, size: int = 20) -> list[Brand]: ...
-    def update(self, id: UUID, entity: Brand) -> Brand: ...
-    def delete(self, id: UUID) -> None: ...
-    def find_by_style_category(self, style_category: str) -> list[Brand]: ...
+class MongoDesignerRepository(_MongoRepository, DesignerRepository):
+    collection_name = "designers"
+    entity_type = Designer
+    default_sort = [("name", ASCENDING)]
 
 
-class MongoCollectionRepository(CollectionRepository):
-    def __init__(self, db): ...
-    def create(self, entity: Collection) -> Collection: ...
-    def get_by_id(self, id: UUID) -> Collection | None: ...
-    def get_all(self, page: int = 0, size: int = 20) -> list[Collection]: ...
-    def update(self, id: UUID, entity: Collection) -> Collection: ...
-    def delete(self, id: UUID) -> None: ...
-    def find_by_filter(self, f: CollectionFilterDto) -> list[Collection]: ...
-    def find_by_brand_id(self, brand_id: UUID) -> list[Collection]: ...
+class MongoBrandRepository(_MongoRepository, BrandRepository):
+    collection_name = "brands"
+    entity_type = Brand
+    default_sort = [("name", ASCENDING)]
+
+    def find_by_style_category(self, style_category: str) -> list[Brand]:
+        return self._find({"style_category": style_category})
+
+    def find_by_head_designer_id(self, designer_id: UUID) -> list[Brand]:
+        return self._find({"head_designer_id": designer_id})
 
 
-class MongoGarmentRepository(GarmentRepository):
-    def __init__(self, db): ...
-    def create(self, entity: Garment) -> Garment: ...
-    def get_by_id(self, id: UUID) -> Garment | None: ...
-    def get_all(self, page: int = 0, size: int = 20) -> list[Garment]: ...
-    def update(self, id: UUID, entity: Garment) -> Garment: ...
-    def delete(self, id: UUID) -> None: ...
-    def find_by_collection_id(self, collection_id: UUID) -> list[Garment]: ...
+class MongoCollectionRepository(_MongoRepository, CollectionRepository):
+    collection_name = "collections"
+    entity_type = Collection
+    default_sort = [("year", DESCENDING), ("title", ASCENDING)]
+
+    def find_by_filter(self, f: CollectionFilterDto,
+                       brand_ids: list[UUID] | None = None) -> list[Collection]:
+        query: dict = {}
+        if f.season:
+            query["season"] = f.season
+        if f.year is not None:
+            query["year"] = f.year
+        if brand_ids is not None:
+            query["brand_id"] = {"$in": brand_ids}
+        return self._find(query, f.page, f.size)
+
+    def find_by_brand_id(self, brand_id: UUID) -> list[Collection]:
+        return self._find({"brand_id": brand_id})
+
+    def find_by_designer_id(self, designer_id: UUID) -> list[Collection]:
+        # designer_ids — масив: умова збігається, якщо дизайнер є серед його елементів
+        return self._find({"designer_ids": designer_id})
+
+
+class MongoGarmentRepository(_MongoRepository, GarmentRepository):
+    collection_name = "garments"
+    entity_type = Garment
+    default_sort = [("name", ASCENDING)]
+
+    def find_by_collection_id(self, collection_id: UUID) -> list[Garment]:
+        return self._find({"collection_id": collection_id})
+
+
+# Схема документів ($jsonSchema) та індекси MongoDB
+_UUID = {"bsonType": "binData"}
+_TEXT = {"bsonType": "string"}
+_NAME = {"bsonType": "string", "minLength": 1}
+
+MONGO_SCHEMAS: dict[str, dict] = {
+    "designers": {
+        "bsonType": "object",
+        "required": ["_id", "name", "biography", "style"],
+        "properties": {"_id": _UUID, "name": _NAME, "biography": _TEXT, "style": _NAME},
+    },
+    "brands": {
+        "bsonType": "object",
+        "required": ["_id", "name", "head_designer_id", "style_category"],
+        "properties": {"_id": _UUID, "name": _NAME, "head_designer_id": _UUID,
+                       "style_category": _NAME},
+    },
+    "collections": {
+        "bsonType": "object",
+        "required": ["_id", "title", "season", "year", "concept_description", "press_release",
+                     "video_url", "brand_id", "designer_ids"],
+        "properties": {
+            "_id": _UUID,
+            "title": _NAME,
+            "season": {"enum": list(SEASONS)},
+            "year": {"bsonType": ["int", "long"], "minimum": 1900, "maximum": 2100},
+            "concept_description": _TEXT,
+            "press_release": _TEXT,
+            "video_url": {"bsonType": "string", "pattern": "^https?://"},
+            "brand_id": _UUID,
+            "designer_ids": {"bsonType": "array", "items": _UUID},
+        },
+    },
+    "garments": {
+        "bsonType": "object",
+        "required": ["_id", "collection_id", "type", "name", "material"],
+        "properties": {"_id": _UUID, "collection_id": _UUID, "type": _NAME, "name": _NAME,
+                       "material": _NAME},
+    },
+}
+
+MONGO_INDEXES: dict[str, list[IndexModel]] = {
+    "designers": [IndexModel([("name", ASCENDING)], name="name")],
+    "brands": [
+        IndexModel([("style_category", ASCENDING), ("name", ASCENDING)], name="style_category_name"),
+        IndexModel([("head_designer_id", ASCENDING)], name="head_designer_id"),
+        IndexModel([("name", ASCENDING)], name="name"),
+    ],
+    "collections": [
+        IndexModel([("season", ASCENDING), ("year", DESCENDING), ("title", ASCENDING)],
+                   name="season_year_title"),
+        IndexModel([("year", DESCENDING), ("title", ASCENDING)], name="year_title"),
+        IndexModel([("brand_id", ASCENDING), ("year", DESCENDING), ("title", ASCENDING)],
+                   name="brand_year_title"),
+        IndexModel([("designer_ids", ASCENDING)], name="designer_ids"),
+    ],
+    "garments": [IndexModel([("collection_id", ASCENDING), ("name", ASCENDING)],
+                            name="collection_name")],
+}
+
+
+def init_mongo_schema(db) -> None:
+    """Створює колекції з валідатором схеми та індекси; повторний виклик безпечний."""
+    existing = set(db.list_collection_names())
+    for name, schema in MONGO_SCHEMAS.items():
+        validator = {"$jsonSchema": schema}
+        if name in existing:
+            db.command("collMod", name, validator=validator)
+        else:
+            try:
+                db.create_collection(name, validator=validator)
+            except CollectionInvalid:  # паралельно створив інший процес
+                db.command("collMod", name, validator=validator)
+        db[name].create_indexes(MONGO_INDEXES[name])
 
 
 #Neo4j

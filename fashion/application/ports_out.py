@@ -18,6 +18,8 @@ class CrudRepository(ABC, Generic[T]):
     @abstractmethod
     def get_by_id(self, id: UUID) -> T | None: ...
     @abstractmethod
+    def get_by_ids(self, ids: list[UUID]) -> list[T]: ...
+    @abstractmethod
     def get_all(self, page: int = 0, size: int = 20) -> list[T]: ...
     @abstractmethod
     def update(self, id: UUID, entity: T) -> T: ...
@@ -33,13 +35,19 @@ class DesignerRepository(CrudRepository[Designer], ABC):
 class BrandRepository(CrudRepository[Brand], ABC):
     @abstractmethod
     def find_by_style_category(self, style_category: str) -> list[Brand]: ...
+    @abstractmethod
+    def find_by_head_designer_id(self, designer_id: UUID) -> list[Brand]: ...
 
 
 class CollectionRepository(CrudRepository[Collection], ABC):
     @abstractmethod
-    def find_by_filter(self, f: CollectionFilterDto) -> list[Collection]: ...
+    def find_by_filter(self, f: CollectionFilterDto,
+                       brand_ids: list[UUID] | None = None) -> list[Collection]:
+        """Сезон і рік беруться з f; стиль сервіс заздалегідь перетворює на brand_ids."""
     @abstractmethod
     def find_by_brand_id(self, brand_id: UUID) -> list[Collection]: ...
+    @abstractmethod
+    def find_by_designer_id(self, designer_id: UUID) -> list[Collection]: ...
 
 
 class GarmentRepository(CrudRepository[Garment], ABC):

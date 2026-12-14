@@ -29,5 +29,24 @@ services:
       mongo:
         condition: service_healthy
 
+  # Генератор даних -> MongoDB. Кількість і частота - GENERATOR_COUNT (0 = без обмеження), GENERATOR_RATE.
+  # Запити до MongoDB на згенерованих даних: docker compose run --rm generator python -m fashion.main queries
+  generator:
+    build: .
+    image: fashion-app:dev
+    container_name: fashion-generator
+    command: ["python", "-m", "fashion.main", "generate"]
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: fashion
+      LOG_DIR: /app/logs
+      GENERATOR_COUNT: "1000"
+      GENERATOR_RATE: "50"
+    volumes:
+      - ./logs:/app/logs
+    depends_on:
+      mongo:
+        condition: service_healthy
+
 volumes:
   mongo-data:

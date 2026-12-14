@@ -36,14 +36,41 @@ class CollectionFacade(CollectionUseCase):
     def __init__(self, information: CollectionInformationService,
                  garments: GarmentInformationService,
                  brands: BrandInformationService,
-                 designers: DesignerInformationService): ...
-    def create_collection(self, dto: CollectionCreateDto) -> CollectionDto: ...
-    def get_collection(self, collection_id: UUID) -> CollectionDetailsDto: ...
-    def filter_collections(self, f: CollectionFilterDto) -> list[CollectionDto]: ...
-    def update_collection(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto: ...
-    def delete_collection(self, collection_id: UUID) -> None: ...
-    def add_garment(self, dto: GarmentCreateDto) -> GarmentDto: ...
-    def delete_garment(self, garment_id: UUID) -> None: ...
+                 designers: DesignerInformationService):
+        self._information = information
+        self._garments = garments
+        self._brands = brands
+        self._designers = designers
+
+    def create_collection(self, dto: CollectionCreateDto) -> CollectionDto:
+        return self._information.create(dto)
+
+    def get_collection(self, collection_id: UUID) -> CollectionDetailsDto:
+        collection = self._information.get_by_id(collection_id)
+        return CollectionDetailsDto(
+            collection=collection,
+            brand=self._brands.get_by_id(collection.brand_id),
+            designers=self._designers.get_by_ids(collection.designer_ids),
+            garments=self._garments.get_by_collection(collection_id),
+        )
+
+    def filter_collections(self, f: CollectionFilterDto) -> list[CollectionDto]:
+        return self._information.filter(f)
+
+    def update_collection(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto:
+        return self._information.update(collection_id, dto)
+
+    def delete_collection(self, collection_id: UUID) -> None:
+        # Каскад: моделі одягу без колекції не мають сенсу
+        for garment in self._garments.get_by_collection(collection_id):
+            self._garments.delete(garment.id)
+        self._information.delete(collection_id)
+
+    def add_garment(self, dto: GarmentCreateDto) -> GarmentDto:
+        return self._garments.create(dto)
+
+    def delete_garment(self, garment_id: UUID) -> None:
+        self._garments.delete(garment_id)
 
 
 class SearchFacade(SearchUseCase):
@@ -59,8 +86,17 @@ class RecommendationFacade(RecommendationUseCase):
 
 
 class GenerationFacade(GenerationUseCase):
-    def __init__(self, generation: DataGenerationService): ...
-    def save_designer(self, dto: DesignerCreateDto) -> DesignerDto: ...
-    def save_brand(self, dto: BrandCreateDto) -> BrandDto: ...
-    def save_collection(self, dto: CollectionCreateDto) -> CollectionDto: ...
-    def save_garment(self, dto: GarmentCreateDto) -> GarmentDto: ...
+    def __init__(self, generation: DataGenerationService):
+        self._generation = generation
+
+    def save_designer(self, dto: DesignerCreateDto) -> DesignerDto:
+        return self._generation.save_designer(dto)
+
+    def save_brand(self, dto: BrandCreateDto) -> BrandDto:
+        return self._generation.save_brand(dto)
+
+    def save_collection(self, dto: CollectionCreateDto) -> CollectionDto:
+        return self._generation.save_collection(dto)
+
+    def save_garment(self, dto: GarmentCreateDto) -> GarmentDto:
+        return self._generation.save_garment(dto)

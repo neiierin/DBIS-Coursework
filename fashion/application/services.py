@@ -1,52 +1,176 @@
 from uuid import UUID
 
-from fashion.application.dto import *  # noqa: F401,F403
+from fashion.application.dto import (
+    BrandCreateDto, BrandDto, CollaborationDto, CollectionCreateDto, CollectionDto,
+    CollectionFilterDto, DesignerCreateDto, DesignerDto, GarmentCreateDto, GarmentDto,
+    SearchRequestDto, SearchResultDto,
+)
+from fashion.application.errors import IntegrityViolationError, NotFoundError
+from fashion.application.mappers import (
+    BrandMapper, CollectionMapper, DesignerMapper, GarmentMapper,
+)
 from fashion.application.ports_out import (
     BrandRepository, CacheRepository, CollectionRepository, DesignerRepository,
     GarmentRepository, RecommendationGraphRepository, RelationGraphRepository,
     SearchIndexRepository,
 )
 
+SEARCH_CACHE_PREFIX = "search:"
+
+
+def _require(entity, name: str, entity_id: UUID):
+    if entity is None:
+        raise NotFoundError(name, entity_id)
+    return entity
+
+
+def _require_all(found: list, ids: list[UUID], name: str) -> None:
+    missing = set(ids) - {e.id for e in found}
+    if missing:
+        raise NotFoundError(name, next(iter(missing)))
+
 
 #CRUD
+# MongoDB не має зовнішніх ключів, тому посилання між сутностями перевіряють сервіси.
 class BrandInformationService:
     """CRUD брендів."""
-    def __init__(self, brand_repository: BrandRepository): ...
-    def create(self, dto: BrandCreateDto) -> BrandDto: ...
-    def get_by_id(self, brand_id: UUID) -> BrandDto: ...
-    def get_all(self, page: int, size: int) -> list[BrandDto]: ...
-    def update(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto: ...
-    def delete(self, brand_id: UUID) -> None: ...
+    def __init__(self, brand_repository: BrandRepository,
+                 designer_repository: DesignerRepository,
+                 collection_repository: CollectionRepository):
+        self._brands = brand_repository
+        self._designers = designer_repository
+        self._collections = collection_repository
+
+    def create(self, dto: BrandCreateDto) -> BrandDto:
+        _require(self._designers.get_by_id(dto.head_designer_id), "Designer", dto.head_designer_id)
+        return BrandMapper.to_dto(self._brands.create(BrandMapper.to_entity(dto)))
+
+    def get_by_id(self, brand_id: UUID) -> BrandDto:
+        return BrandMapper.to_dto(_require(self._brands.get_by_id(brand_id), "Brand", brand_id))
+
+    def get_all(self, page: int, size: int) -> list[BrandDto]:
+        return [BrandMapper.to_dto(b) for b in self._brands.get_all(page, size)]
+
+    def find_by_style(self, style_category: str) -> list[BrandDto]:
+        return [BrandMapper.to_dto(b) for b in self._brands.find_by_style_category(style_category)]
+
+    def update(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto:
+        _require(self._brands.get_by_id(brand_id), "Brand", brand_id)
+        _require(self._designers.get_by_id(dto.head_designer_id), "Designer", dto.head_designer_id)
+        return BrandMapper.to_dto(self._brands.update(brand_id, BrandMapper.to_entity(dto, brand_id)))
+
+    def delete(self, brand_id: UUID) -> None:
+        if self._collections.find_by_brand_id(brand_id):
+            raise IntegrityViolationError(f"Brand {brand_id} має колекції — спершу видаліть їх")
+        self._brands.delete(brand_id)
 
 
 class DesignerInformationService:
     """CRUD дизайнерів."""
-    def __init__(self, designer_repository: DesignerRepository): ...
-    def create(self, dto: DesignerCreateDto) -> DesignerDto: ...
-    def get_by_id(self, designer_id: UUID) -> DesignerDto: ...
-    def get_all(self, page: int, size: int) -> list[DesignerDto]: ...
-    def update(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto: ...
-    def delete(self, designer_id: UUID) -> None: ...
+    def __init__(self, designer_repository: DesignerRepository,
+                 brand_repository: BrandRepository,
+                 collection_repository: CollectionRepository):
+        self._designers = designer_repository
+        self._brands = brand_repository
+        self._collections = collection_repository
+
+    def create(self, dto: DesignerCreateDto) -> DesignerDto:
+        return DesignerMapper.to_dto(self._designers.create(DesignerMapper.to_entity(dto)))
+
+    def get_by_id(self, designer_id: UUID) -> DesignerDto:
+        designer = _require(self._designers.get_by_id(designer_id), "Designer", designer_id)
+        return DesignerMapper.to_dto(designer)
+
+    def get_by_ids(self, designer_ids: list[UUID]) -> list[DesignerDto]:
+        return [DesignerMapper.to_dto(d) for d in self._designers.get_by_ids(designer_ids)]
+
+    def get_all(self, page: int, size: int) -> list[DesignerDto]:
+        return [DesignerMapper.to_dto(d) for d in self._designers.get_all(page, size)]
+
+    def update(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto:
+        _require(self._designers.get_by_id(designer_id), "Designer", designer_id)
+        entity = DesignerMapper.to_entity(dto, designer_id)
+        return DesignerMapper.to_dto(self._designers.update(designer_id, entity))
+
+    def delete(self, designer_id: UUID) -> None:
+        if self._brands.find_by_head_designer_id(designer_id):
+            raise IntegrityViolationError(f"Designer {designer_id} є головним дизайнером бренду")
+        if self._collections.find_by_designer_id(designer_id):
+            raise IntegrityViolationError(f"Designer {designer_id} є автором колекцій")
+        self._designers.delete(designer_id)
 
 
 class CollectionInformationService:
     """CRUD колекцій + фільтрація за сезоном, роком, стилем."""
-    def __init__(self, collection_repository: CollectionRepository): ...
-    def create(self, dto: CollectionCreateDto) -> CollectionDto: ...
-    def get_by_id(self, collection_id: UUID) -> CollectionDto: ...
-    def filter(self, f: CollectionFilterDto) -> list[CollectionDto]: ...
-    def update(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto: ...
-    def delete(self, collection_id: UUID) -> None: ...
+    def __init__(self, collection_repository: CollectionRepository,
+                 brand_repository: BrandRepository,
+                 designer_repository: DesignerRepository):
+        self._collections = collection_repository
+        self._brands = brand_repository
+        self._designers = designer_repository
+
+    def _check_references(self, dto: CollectionCreateDto) -> None:
+        _require(self._brands.get_by_id(dto.brand_id), "Brand", dto.brand_id)
+        _require_all(self._designers.get_by_ids(dto.designer_ids), dto.designer_ids, "Designer")
+
+    def create(self, dto: CollectionCreateDto) -> CollectionDto:
+        self._check_references(dto)
+        return CollectionMapper.to_dto(self._collections.create(CollectionMapper.to_entity(dto)))
+
+    def get_by_id(self, collection_id: UUID) -> CollectionDto:
+        collection = _require(self._collections.get_by_id(collection_id), "Collection", collection_id)
+        return CollectionMapper.to_dto(collection)
+
+    def filter(self, f: CollectionFilterDto) -> list[CollectionDto]:
+        brand_ids = None
+        if f.style:
+            # Стиль належить бренду: спершу знаходимо бренди цього стилю
+            brand_ids = [b.id for b in self._brands.find_by_style_category(f.style)]
+            if not brand_ids:
+                return []
+        return [CollectionMapper.to_dto(c) for c in self._collections.find_by_filter(f, brand_ids)]
+
+    def get_by_brand(self, brand_id: UUID) -> list[CollectionDto]:
+        return [CollectionMapper.to_dto(c) for c in self._collections.find_by_brand_id(brand_id)]
+
+    def get_by_designer(self, designer_id: UUID) -> list[CollectionDto]:
+        return [CollectionMapper.to_dto(c) for c in self._collections.find_by_designer_id(designer_id)]
+
+    def update(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto:
+        _require(self._collections.get_by_id(collection_id), "Collection", collection_id)
+        self._check_references(dto)
+        entity = CollectionMapper.to_entity(dto, collection_id)
+        return CollectionMapper.to_dto(self._collections.update(collection_id, entity))
+
+    def delete(self, collection_id: UUID) -> None:
+        self._collections.delete(collection_id)
 
 
 class GarmentInformationService:
     """CRUD моделей одягу."""
-    def __init__(self, garment_repository: GarmentRepository): ...
-    def create(self, dto: GarmentCreateDto) -> GarmentDto: ...
-    def get_by_id(self, garment_id: UUID) -> GarmentDto: ...
-    def get_by_collection(self, collection_id: UUID) -> list[GarmentDto]: ...
-    def update(self, garment_id: UUID, dto: GarmentCreateDto) -> GarmentDto: ...
-    def delete(self, garment_id: UUID) -> None: ...
+    def __init__(self, garment_repository: GarmentRepository,
+                 collection_repository: CollectionRepository):
+        self._garments = garment_repository
+        self._collections = collection_repository
+
+    def create(self, dto: GarmentCreateDto) -> GarmentDto:
+        _require(self._collections.get_by_id(dto.collection_id), "Collection", dto.collection_id)
+        return GarmentMapper.to_dto(self._garments.create(GarmentMapper.to_entity(dto)))
+
+    def get_by_id(self, garment_id: UUID) -> GarmentDto:
+        return GarmentMapper.to_dto(_require(self._garments.get_by_id(garment_id), "Garment", garment_id))
+
+    def get_by_collection(self, collection_id: UUID) -> list[GarmentDto]:
+        return [GarmentMapper.to_dto(g) for g in self._garments.find_by_collection_id(collection_id)]
+
+    def update(self, garment_id: UUID, dto: GarmentCreateDto) -> GarmentDto:
+        _require(self._garments.get_by_id(garment_id), "Garment", garment_id)
+        _require(self._collections.get_by_id(dto.collection_id), "Collection", dto.collection_id)
+        entity = GarmentMapper.to_entity(dto, garment_id)
+        return GarmentMapper.to_dto(self._garments.update(garment_id, entity))
+
+    def delete(self, garment_id: UUID) -> None:
+        self._garments.delete(garment_id)
 
 
 # ---------- Зв'язки, рекомендації, пошук ----------
@@ -54,19 +178,34 @@ class CollaborationService:
     """Головний дизайнер бренду, колекції та колаборації дизайнера (Neo4j)."""
     def __init__(self, designer_repository: DesignerRepository,
                  collection_repository: CollectionRepository,
-                 relation_repository: RelationGraphRepository): ...
-    def get_head_designer(self, head_designer_id: UUID) -> DesignerDto: ...
-    def get_collections(self, designer_id: UUID) -> list[CollectionDto]: ...
-    def get_collaborations(self, designer_id: UUID) -> list[CollaborationDto]: ...
+                 relation_repository: RelationGraphRepository):
+        self._designers = designer_repository
+        self._collections = collection_repository
+        self._relations = relation_repository
+
+    def get_head_designer(self, head_designer_id: UUID) -> DesignerDto:
+        designer = _require(self._designers.get_by_id(head_designer_id), "Designer", head_designer_id)
+        return DesignerMapper.to_dto(designer)
+
+    def get_collections(self, designer_id: UUID) -> list[CollectionDto]:
+        return [CollectionMapper.to_dto(c) for c in self._collections.find_by_designer_id(designer_id)]
+
+    def get_collaborations(self, designer_id: UUID) -> list[CollaborationDto]: ...  # Neo4j — наступний етап
 
 
 class BrandRecommendationService:
     """Схожі бренди за стилістикою та речі з тієї ж колекції."""
     def __init__(self, graph_repository: RecommendationGraphRepository,
                  brand_repository: BrandRepository,
-                 garment_repository: GarmentRepository): ...
-    def similar_brands(self, brand_id: UUID, limit: int = 5) -> list[BrandDto]: ...
-    def same_collection_garments(self, collection_id: UUID) -> list[GarmentDto]: ...
+                 garment_repository: GarmentRepository):
+        self._graph = graph_repository
+        self._brands = brand_repository
+        self._garments = garment_repository
+
+    def similar_brands(self, brand_id: UUID, limit: int = 5) -> list[BrandDto]: ...  # Neo4j — наступний етап
+
+    def same_collection_garments(self, collection_id: UUID) -> list[GarmentDto]:
+        return [GarmentMapper.to_dto(g) for g in self._garments.find_by_collection_id(collection_id)]
 
 
 class FullTextSearchService:
@@ -85,15 +224,50 @@ class SearchCacheService:
 
 #Запис згенерованих даних
 class DataGenerationService:
-    """Запис у MongoDB, потім оновлення Elasticsearch і Neo4j та скидання кешу."""
+    """Запис у MongoDB, потім оновлення Elasticsearch і Neo4j та скидання кешу.
+
+    Поки адаптери Elasticsearch, Neo4j і Redis не реалізовані, відповідні параметри = None
+    і дані пишуться лише в MongoDB.
+    """
     def __init__(self, designer_repository: DesignerRepository,
                  brand_repository: BrandRepository,
                  collection_repository: CollectionRepository,
                  garment_repository: GarmentRepository,
-                 search_index: SearchIndexRepository,
-                 relation_repository: RelationGraphRepository,
-                 cache: CacheRepository): ...
-    def save_designer(self, dto: DesignerCreateDto) -> DesignerDto: ...
-    def save_brand(self, dto: BrandCreateDto) -> BrandDto: ...
-    def save_collection(self, dto: CollectionCreateDto) -> CollectionDto: ...
-    def save_garment(self, dto: GarmentCreateDto) -> GarmentDto: ...
+                 search_index: SearchIndexRepository | None = None,
+                 relation_repository: RelationGraphRepository | None = None,
+                 cache: CacheRepository | None = None):
+        self._designers = designer_repository
+        self._brands = brand_repository
+        self._collections = collection_repository
+        self._garments = garment_repository
+        self._search_index = search_index
+        self._relations = relation_repository
+        self._cache = cache
+
+    def _invalidate_search_cache(self) -> None:
+        if self._cache:
+            self._cache.invalidate(SEARCH_CACHE_PREFIX)
+
+    def save_designer(self, dto: DesignerCreateDto) -> DesignerDto:
+        designer = self._designers.create(DesignerMapper.to_entity(dto))
+        if self._search_index:
+            self._search_index.index_designer(designer)
+        self._invalidate_search_cache()
+        return DesignerMapper.to_dto(designer)
+
+    def save_brand(self, dto: BrandCreateDto) -> BrandDto:
+        return BrandMapper.to_dto(self._brands.create(BrandMapper.to_entity(dto)))
+
+    def save_collection(self, dto: CollectionCreateDto) -> CollectionDto:
+        collection = self._collections.create(CollectionMapper.to_entity(dto))
+        if self._search_index:
+            self._search_index.index_collection(collection)
+        if self._relations:
+            for designer_id in collection.designer_ids:
+                self._relations.link_designer_to_collection(designer_id, collection.id)
+            self._relations.link_collection_to_brand(collection.id, collection.brand_id)
+        self._invalidate_search_cache()
+        return CollectionMapper.to_dto(collection)
+
+    def save_garment(self, dto: GarmentCreateDto) -> GarmentDto:
+        return GarmentMapper.to_dto(self._garments.create(GarmentMapper.to_entity(dto)))

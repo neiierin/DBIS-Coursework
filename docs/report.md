@@ -11,7 +11,9 @@
 | 14.12.2026 | Розділ 2: контейнеризація — рішення та обґрунтування, схема розгортання, власний образ і зв'язка «застосунок + MongoDB» | `MongoDesignerRepository` реалізовано, додано Docker-файли |
 | 14.12.2026 | Розділ 3: аналіз потреб системи — RDBMS чи NoSQL | — |
 | 14.12.2026 | Розділ 4: теорема CAP — компроміси за частинами системи та надійність БД | — |
-| _після завершення реалізації_ | Розділ 5: фінальна схема взаємодії елементів | — |
+| 15.12.2026 | Розділ 5: обрані СУБД і версії, схема проєкту з назвами СУБД | — |
+| 15.12.2026 | Розділ 6: MongoDB — дані, запити на запис і пошук, генератор даних | реалізовано всі адаптери MongoDB, CRUD-сервіси, генератор |
+| _після завершення реалізації_ | Розділ 7: фінальна схема взаємодії елементів | — |
 
 ---
 
@@ -862,7 +864,214 @@ flowchart LR
 
 ---
 
-## 5. Фінальна схема взаємодії елементів
+## 5. Обрані СУБД — 15.12.2026
+
+### 5.1 Рішення
+
+| СУБД | Версія і образ Docker | Драйвер Python | Роль у системі | Що зберігає | Стан |
+|---|---|---|---|---|---|
+| **MongoDB** Community | 7.0, `mongo:7` | `pymongo` 4 | Основне сховище, джерело істини; найбільший обсяг даних | Колекції документів `designers`, `brands`, `collections`, `garments` | **Підключено** (розділ 6) |
+| **Neo4j** Community | 5, `neo4j:5-community` | `neo4j` 5 | Граф зв'язків: колаборації, рекомендації | Вузли дизайнерів, колекцій, брендів; зв'язки `:РОЗРОБИВ`, `:ПРЕДСТАВЛЕНА_БРЕНДОМ` | Заплановано |
+| **Elasticsearch** | 8, `docker.elastic.co/elasticsearch/elasticsearch:8.x` | `elasticsearch` 8 (основна версія клієнта має збігатися з версією сервера) | Повнотекстовий пошук | Індекси `collections` (концепція, прес-реліз) і `designers` (біографія) | Заплановано |
+| **Redis** | 7, `redis:7-alpine` | `redis` | Кеш | Ключі `search:*` → результат пошуку, TTL 300 с | Заплановано |
+
+Конкретний патч-реліз Elasticsearch зафіксуємо, коли додаватимемо його в `docker-compose.yml`.
+
+### 5.2 Чому не інші СУБД
+
+| СУБД | Чому не обрано |
+|---|---|
+| MariaDB, PostgreSQL | Реляційна модель розглянута в розділі 3: вона не замінює граф, пошук і кеш, а лише замінила б MongoDB. |
+| CockroachDB | Розподілена SQL-СУБД із сильною узгодженістю. Це та сама реляційна модель, а кластер на кількох вузлах нам не потрібен (розділ 4). |
+| Cassandra | Розрахована на величезні потоки записів і запити за наперед відомим ключем: під кожен запит потрібна окрема таблиця. У нас тисячі документів і довільні фільтри (сезон, рік, стиль, бренд, дизайнер), а від основного сховища потрібна сильна узгодженість (розділ 4). |
+| ArangoDB | Поєднує документи й граф і могла б замінити MongoDB + Neo4j. Але для Cypher і MongoDB є значно більше документації та навчальних матеріалів. |
+| OpenSearch | Відгалуження Elasticsearch із майже тим самим API; обрали оригінал через документацію і клієнт. |
+| Memcached | Лише «ключ → значення»: немає пошуку ключів за префіксом, потрібного для скидання кешу `search:*`. |
+
+### 5.3 Схема проєкту з обраними СУБД
+
+```mermaid
+flowchart LR
+    gen["DataGenerator<br/>генератор даних"]
+    api["REST-контролери<br/>(планується)"]
+
+    subgraph APP["fashion.application"]
+        facades["фасади<br/>(*UseCase)"]
+        services["сервіси"]
+        ports["вихідні порти<br/>(*Repository)"]
+    end
+
+    subgraph ADP["fashion.adapters.outbound"]
+        ma["Mongo*Repository<br/>pymongo 4"]
+        na["Neo4j*Repository<br/>neo4j 5"]
+        ea["ElasticsearchSearchRepository<br/>elasticsearch 8"]
+        ra["RedisCacheRepository<br/>redis"]
+    end
+
+    mongo[("MongoDB 7.0<br/>designers, brands,<br/>collections, garments")]
+    neo[("Neo4j 5 Community<br/>:РОЗРОБИВ,<br/>:ПРЕДСТАВЛЕНА_БРЕНДОМ")]
+    es[("Elasticsearch 8<br/>індекси collections,<br/>designers")]
+    redis[("Redis 7<br/>search:*, TTL 300 с")]
+
+    gen --> facades
+    api -.-> facades
+    facades --> services
+    services --> ports
+    ma -->|реалізує| ports
+    na -.->|реалізує| ports
+    ea -.->|реалізує| ports
+    ra -.->|реалізує| ports
+    ma ==> mongo
+    na -.-> neo
+    ea -.-> es
+    ra -.-> redis
+
+    classDef planned stroke-dasharray: 5 5
+    class api,na,ea,ra,neo,es,redis planned
+```
+
+**Рис. 11.** Схема проєкту з обраними СУБД і драйверами (станом на 15.12.2026). Суцільні лінії позначають уже працюючий шлях даних (генератор → MongoDB), пунктирні — заплановане.
+
+---
+
+## 6. MongoDB: дані та запити — 15.12.2026
+
+MongoDB — основне сховище: у ньому зберігаються всі сутності, і з нього відновлюються інші сховища. Зв'язок із застосунком — через адаптери [`outbound.py`](../fashion/adapters/outbound.py), які реалізують вихідні порти. Ідентифікатор документа `_id` — UUID сутності; клієнт створюється з параметром `uuidRepresentation="standard"`.
+
+### 6.1 Колекції, схема документів та індекси
+
+Під час запуску застосунок викликає `init_mongo_schema()`. Ця функція створює колекції з валідатором `$jsonSchema` та індекси; повторний виклик безпечний. Документ, що не відповідає схемі, MongoDB відхиляє: під час перевірки вставка колекції з `season: "Winter"` і `year: 3000` завершилась помилкою `121 Document failed validation`.
+
+| Колекція | Поля документа | Правила валідатора | Індекси |
+|---|---|---|---|
+| `designers` | `_id`, `name`, `biography`, `style` | усі поля обов'язкові; `_id` — UUID; `name`, `style` — непорожні рядки | `name` |
+| `brands` | `_id`, `name`, `head_designer_id`, `style_category` | усі обов'язкові; `head_designer_id` — UUID | `style_category_name` (`style_category`, `name`), `head_designer_id`, `name` |
+| `collections` | `_id`, `title`, `season`, `year`, `concept_description`, `press_release`, `video_url`, `brand_id`, `designer_ids` | усі обов'язкові; `season` ∈ {`SS`, `FW`, `Resort`, `Pre-Fall`}; `year` — ціле 1900–2100; `video_url` починається з `http(s)://`; `designer_ids` — масив UUID | `season_year_title`, `year_title`, `brand_year_title`, `designer_ids` (індекс за елементами масиву) |
+| `garments` | `_id`, `collection_id`, `type`, `name`, `material` | усі обов'язкові; `collection_id` — UUID | `collection_name` (`collection_id`, `name`) |
+
+Сезони: `SS` — весна-літо, `FW` — осінь-зима, `Resort` — круїзна, `Pre-Fall` — передосіння. Додаткові поля валідатор не забороняє: модель можна розширювати без міграцій (розділ 3).
+
+Приклади документів із бази, створених генератором (вивід `mongosh`):
+
+```js
+// designers
+{ _id: UUID('497830a6-2cf5-4dee-a07a-fce8e49b02ec'), name: 'Іван Савчук',
+  biography: 'Іван Савчук. Стиль: класика. Освіта: Львівська національна академія мистецтв. Студія у Харкові. Ключова тема робіт — сад після дощу.',
+  style: 'класика' }
+
+// brands
+{ _id: UUID('a1e85573-9287-49e3-94c5-5eead09f5b0a'), name: 'Maison Ora',
+  head_designer_id: UUID('96d54389-4495-477f-974b-7c8a0c100800'), style_category: 'етно' }
+
+// collections
+{ _id: UUID('75859c71-c7a1-459d-9a72-afe52d74f0ec'), title: 'Вільний простір', season: 'Pre-Fall', year: 2026,
+  concept_description: 'Колекція «Вільний простір» досліджує тему «індустріальна спадщина» через стиль «стрітвір». Основні матеріали — бавовна і перероблений поліестер, палітра — землиста.',
+  press_release: 'Maison Ora представляє колекцію «Вільний простір» сезону Pre-Fall 2026. Над колекцією працювали дизайнери: 1.',
+  video_url: 'https://video.example.com/collections/90045582c806',
+  brand_id: UUID('a1e85573-9287-49e3-94c5-5eead09f5b0a'),
+  designer_ids: [ UUID('497830a6-2cf5-4dee-a07a-fce8e49b02ec') ] }
+
+// garments
+{ _id: UUID('89d714b4-e237-470a-a8ec-1fd62f07ec3b'), collection_id: UUID('75859c71-c7a1-459d-9a72-afe52d74f0ec'),
+  type: 'светр', name: 'Светр «Дана»', material: 'бавовна' }
+```
+
+### 6.2 Запити на запис
+
+Спільна частина CRUD реалізована один раз у базовому класі `_MongoRepository`; чотири репозиторії лише задають колекцію, тип сутності та порядок сортування.
+
+| Метод порту | Операція MongoDB | Хто викликає |
+|---|---|---|
+| `create(entity)` | `insert_one({_id: <UUID>, ...поля сутності})` | `*InformationService.create`, `DataGenerationService.save_*` |
+| `update(id, entity)` | `replace_one({_id: id}, документ)`; якщо `matched_count == 0` — помилка `LookupError` | `*InformationService.update` |
+| `delete(id)` | `delete_one({_id: id})` | `*InformationService.delete`, `CollectionFacade.delete_collection` |
+| — | `create_collection(validator)` / `collMod`, `create_indexes` | `init_mongo_schema()` під час старту |
+
+### 6.3 Запити на пошук
+
+Для кожного запиту виконано `explain("executionStats")` на згенерованих даних. Усі запити використовують індекс (`IXSCAN`), і кількість переглянутих документів дорівнює кількості повернутих.
+
+| Метод порту | Фільтр і сортування | Індекс | Результат перевірки |
+|---|---|---|---|
+| `get_by_id(id)` | `{_id: id}` | `_id` | 1 документ |
+| `get_by_ids(ids)` | `{_id: {$in: ids}}`, сорт. за полем за замовчуванням | `_id` | дизайнери колекції |
+| `get_all(page, size)` | `{}`, сорт. за `name` (колекції — `year` ↓, `title`), `skip(page*size)`, `limit(size)` | `name` / `year_title` | 5 дизайнерів |
+| `BrandRepository.find_by_style_category(s)` | `{style_category: s}`, сорт. `name` | `style_category_name` | 4 з 4 переглянутих |
+| `BrandRepository.find_by_head_designer_id(id)` | `{head_designer_id: id}` | `head_designer_id` | 1 з 1 |
+| `CollectionRepository.find_by_filter(f, brand_ids)` | `{season, year, brand_id: {$in: brand_ids}}` — лише задані умови; сорт. `year` ↓, `title`; пагінація з `f` | `season_year_title` або `brand_year_title` | 6 з 6 (сезон + рік) |
+| `CollectionRepository.find_by_brand_id(id)` | `{brand_id: id}` | `brand_year_title` | 3 з 3 |
+| `CollectionRepository.find_by_designer_id(id)` | `{designer_ids: id}` — збіг з елементом масиву | `designer_ids` | 27 з 27 |
+| `GarmentRepository.find_by_collection_id(id)` | `{collection_id: id}`, сорт. `name` | `collection_name` | 1 з 1 |
+
+**Фільтр колекцій за стилем.** Стиль належить бренду, тому `CollectionInformationService.filter` спершу знаходить бренди стилю (`find_by_style_category`), а потім передає їхні id у `find_by_filter` як умову `brand_id: {$in: [...]}`. Так виправлено проблему 3 з п. 1.8.
+
+**Картка колекції** (`CollectionFacade.get_collection`) складається з чотирьох запитів за індексами: колекція за `_id`, бренд за `_id`, дизайнери через `$in`, моделі одягу за `collection_id`.
+
+### 6.4 Цілісність посилань
+
+У MongoDB немає зовнішніх ключів, тому посилання перевіряють сервіси (проблема 8 з п. 1.8):
+
+- бренд можна створити лише з наявним головним дизайнером; колекцію — з наявними брендом і дизайнерами; модель одягу — з наявною колекцією. Інакше — `NotFoundError`;
+- не можна видалити дизайнера, який очолює бренд або є автором колекції, і бренд, у якого є колекції. Інакше — `IntegrityViolationError`;
+- видалення колекції через `CollectionFacade` спершу видаляє її моделі одягу (каскад).
+
+### 6.5 Генератор даних
+
+`DataGenerator` ([inbound.py](../fashion/adapters/inbound.py)) створює правдоподібні дані українською: імена дизайнерів, біографії, назви брендів і колекцій, концепції, прес-релізи, моделі одягу з матеріалами. Порядок генерації враховує посилання: спершу по одному дизайнеру, бренду й колекції, далі тип сутності обирається випадково з вагами — дизайнер 10 %, бренд 5 %, колекція 25 %, модель одягу 60 %. Записи йдуть через `GenerationFacade` → `DataGenerationService` → репозиторії MongoDB. Коли буде реалізовано адаптери Elasticsearch, Neo4j і Redis, той самий сервіс почне оновлювати і їх: точки виклику вже є, а відповідні параметри поки дорівнюють `None`.
+
+Запуск (параметри — змінні `GENERATOR_COUNT`, `GENERATOR_RATE` у `docker-compose.yml`; `GENERATOR_COUNT=0` — безперервна генерація):
+
+```
+docker compose up generator                                            # 1000 записів, 50 записів/с
+docker compose run --rm generator python -m fashion.main queries       # усі запити з п. 6.2–6.3
+```
+
+Лог генератора (`./logs/generate.log`; час у логах — UTC):
+
+```
+2026-12-14 22:10:37,858 INFO [cf546bd36869] fashion.generator: Генерація: 1000 записів, 50.0 записів/с
+2026-12-14 22:10:39,943 INFO [cf546bd36869] fashion.generator: Згенеровано 100: {'designer': 10, 'brand': 4, 'collection': 26, 'garment': 60}
+...
+2026-12-14 22:10:58,879 INFO [cf546bd36869] fashion.generator: Генерацію завершено: 1000 записів за 21.0 с ({'designer': 84, 'brand': 51, 'collection': 254, 'garment': 611})
+```
+
+Після генерації в базі: 86 дизайнерів (84 від генератора + 2 з перевірки Docker у розділі 2), 51 бренд, 254 колекції, 611 моделей одягу.
+
+### 6.6 Результат виконання запитів
+
+Вивід команди `queries` (`./logs/queries.log`, скорочено):
+
+```
+fashion.main: designers.get_all(page=0, size=5): ['Demo Designer 93637d', 'Demo Designer fc3f3a', 'Іван Гончар', 'Іван Коваль', 'Іван Коваль']
+fashion.main: brands.find_by_style_category('етно'): 4 брендів
+fashion.main: brands.find_by_head_designer_id(96d54389-…): ['Maison Ora']
+fashion.main: collections.find_by_filter(season=Pre-Fall, year=2026): 6 колекцій
+fashion.main: CollectionInformationService.filter(style='етно') -> brand_id $in: 7 колекцій
+fashion.main: collections.find_by_brand_id(a1e85573-…): 3 колекцій
+fashion.main: collections.find_by_designer_id(497830a6-…): 27 колекцій
+fashion.main: garments.find_by_collection_id(75859c71-…): ['Светр «Дана»']
+fashion.main: CollectionFacade.get_collection: «Вільний простір» Pre-Fall 2026, бренд Maison Ora, дизайнери ['Іван Савчук'], моделей одягу 1
+fashion.main: create: DesignerDto(id=UUID('4302a465-…'), name='Тимчасовий Дизайнер', biography='Запис для перевірки CRUD.', style='мінімалізм')
+fashion.main: update: DesignerDto(id=UUID('4302a465-…'), name='Тимчасовий Дизайнер', biography='Біографію оновлено.', style='авангард')
+fashion.main: delete: після видалення get_by_id -> None
+fashion.main: Видалення головного дизайнера відхилено: Designer 96d54389-… є головним дизайнером бренду
+fashion.main: Бренд із неіснуючим головним дизайнером відхилено: Designer 4302a465-… не знайдено
+```
+
+### 6.7 Зміни в архітектурі порівняно з розділом 1
+
+- **Нові методи портів:** `CrudRepository.get_by_ids`, `BrandRepository.find_by_head_designer_id`, `CollectionRepository.find_by_designer_id`; `find_by_filter` отримав параметр `brand_ids`.
+- **Сервіси CRUD отримали додаткові репозиторії** для перевірки посилань: наприклад, `BrandInformationService(brand, designer, collection)`. Тому зв'язки «сервіс → порт» на рис. 4 доповнилися.
+- **Нові модулі:** [`errors.py`](../fashion/application/errors.py) (`NotFoundError`, `IntegrityViolationError`) і [`logging_setup.py`](../fashion/logging_setup.py). У домені з'явилася константа `SEASONS`.
+- **Реалізовано:** мапери, `main.build_application()` для MongoDB, `CollectionFacade`, `GenerationFacade` і `DataGenerator`.
+- **Стан проблем із п. 1.8:**
+  - виправлено проблеми 2 (колекції дизайнера), 3 (фільтр за стилем), 6 (мапери й генерація UUID) і 8 (цілісність посилань);
+  - проблему 9 виправлено в `services.py`;
+  - проблема 1 (синхронізація похідних сховищ під час CRUD) лишається до підключення Elasticsearch, Neo4j і Redis.
+
+---
+
+## 7. Фінальна схема взаємодії елементів
 
 > **Статус:** ще не додано. Розділ буде заповнено після завершення реалізації, із позначкою дати та хешем коміту.
 
@@ -870,4 +1079,4 @@ flowchart LR
 
 1. Схему компонентів у робочій конфігурації: вебфреймворк, `build_application()`, контейнери MongoDB, Neo4j, Elasticsearch і Redis (доповнення рис. 9).
 2. Схеми послідовності основних сценаріїв (CRUD, пошук із кешем, картка бренду, рекомендації, генерація даних), звірені з реалізованим кодом.
-3. Перелік відмінностей від проєктних схем (рис. 1–8, рис. 10) і стан проблем із п. 1.8.
+3. Перелік відмінностей від проєктних схем (рис. 1–8, 10, 11) і стан проблем із п. 1.8.

@@ -14,30 +14,9 @@ from pymongo.errors import PyMongoError
 
 from fashion.adapters.outbound import MongoDesignerRepository
 from fashion.domain.models import Designer
+from fashion.logging_setup import setup_logging
 
 log = logging.getLogger("fashion.docker_demo")
-
-
-def setup_logging(log_dir: Path) -> Path:
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / "app.log"
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(hostname)s] %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout),
-                  logging.FileHandler(log_file, encoding="utf-8")],
-    )
-    # Ім'я хоста = id контейнера: у файлі видно, з якого запуску рядок.
-    hostname = os.uname().nodename if hasattr(os, "uname") else os.getenv("COMPUTERNAME", "local")
-    old_factory = logging.getLogRecordFactory()
-
-    def factory(*args, **kwargs):
-        record = old_factory(*args, **kwargs)
-        record.hostname = hostname
-        return record
-
-    logging.setLogRecordFactory(factory)
-    return log_file
 
 
 def main() -> int:

@@ -10,4 +10,7 @@ Mariia Pavliuk/Adelina Khytrenko/Kadina Diana
 ```
 docker compose up --build   # застосунок + MongoDB; лог пишеться в ./logs/app.log
 docker compose down         # видалити контейнери (логи й дані MongoDB лишаються)
+
+docker compose up generator                                        # генератор: 1000 записів у MongoDB
+docker compose run --rm generator python -m fashion.main queries   # усі запити до MongoDB
 ```

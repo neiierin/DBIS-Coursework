@@ -2,6 +2,9 @@
 from dataclasses import dataclass, field
 from uuid import UUID
 
+# Сезони колекцій: SS — весна-літо, FW — осінь-зима, Resort — круїзна, Pre-Fall — передосіння
+SEASONS = ("SS", "FW", "Resort", "Pre-Fall")
+
 # Designer
 @dataclass
 class Designer:
