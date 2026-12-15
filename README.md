@@ -5,8 +5,6 @@ Mariia Pavliuk/Adelina Khytrenko/Kadina Diana
 
 # `Controller -> Facade -> Service(s) -> Repository (порт) <- Adapter (MongoDB / Neo4j / Elasticsearch / Redis)`
 
-Звіт про роботу (архітектура, СУБД, шардинг, map-reduce, пошук, кеш, реплікація, міграції, ORM, транзакції, тести, навантаження): [Файли/Звіт.md](Файли/Звіт.md). Там само — PDF з вимогами.
-
 | СУБД | Роль | Репліки |
 |---|---|---|
 | MongoDB 7 (2 mongos + 3 шарди) | основне сховище, джерело істини; ORM — MongoEngine | config-сервер і кожен шард — набір із 3 реплік на 3 з 4 «серверів» |
