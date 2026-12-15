@@ -252,8 +252,20 @@ class _OrmRepository:
     def get_by_ids(self, ids: list[UUID]) -> list:
         return self._list(self.document.objects(id__in=list(ids)))
 
-    def get_all(self, page: int = 0, size: int = 20) -> list:
-        return self._list(self.document.objects, page, size)
+    # Порядки списку: "new" — спершу нові (created_at; старі документи без поля — після нових,
+    # за _id, тобто вперемішку); "name" — за українською абеткою (індекс із тією ж collation).
+    orders: dict[str, tuple[str, ...]] = {}
+
+    def get_all(self, page: int = 0, size: int = 20, order: str | None = None) -> list:
+        fields = self.orders.get(order or "")
+        if not fields:
+            return self._list(self.document.objects, page, size)
+        queryset = self.document.objects.order_by(*fields)
+        if fields[0].lstrip("-") == "name":
+            queryset = queryset.collation(orm.UK_COLLATION)
+        if size:
+            queryset = queryset.skip(page * size).limit(size)
+        return [self._entity(document) for document in queryset]
 
     def iterate_all(self, batch_size: int = 1000) -> Iterator[list]:
         last = None
@@ -286,6 +298,7 @@ class _OrmRepository:
         values = self._validated(replace(entity, id=id))
         values.pop("_id")
         values.pop("version", None)
+        values.pop("created_at", None)   # час створення не змінюється при оновленні
         # Одна атомарна операція: перевірка версії + заміна полів + version+1
         raw = self._collection.find_one_and_update(
             self._target(id, expected_version), {"$set": values, "$inc": {"version": 1}},
@@ -314,12 +327,14 @@ class MongoDesignerRepository(_OrmRepository, DesignerRepository):
     document = orm.DesignerDocument
     entity_type = Designer
     order_by = ("name",)
+    orders = {"new": ("-created_at", "id"), "name": ("name",)}
 
 
 class MongoBrandRepository(_OrmRepository, BrandRepository):
     document = orm.BrandDocument
     entity_type = Brand
     order_by = ("name",)
+    orders = {"new": ("-created_at", "id"), "name": ("name",)}
 
     def find_by_style_category(self, style_category: str) -> list[Brand]:
         return self._list(self.document.objects(style_category=style_category))
@@ -334,7 +349,7 @@ class MongoBrandRepository(_OrmRepository, BrandRepository):
 class MongoCollectionRepository(_OrmRepository, CollectionRepository):
     document = orm.CollectionDocument
     entity_type = Collection
-    order_by = ("-year", "title")
+    order_by = ("-year", "id")   # у межах року — за id, щоб однакові назви не йшли підряд
 
     def find_by_filter(self, f: CollectionFilterDto,
                        brand_ids: list[UUID] | None = None) -> list[Collection]:
@@ -353,6 +368,9 @@ class MongoCollectionRepository(_OrmRepository, CollectionRepository):
     def find_by_designer_id(self, designer_id: UUID) -> list[Collection]:
         # designer_ids — масив: умова збігається, якщо дизайнер є серед його елементів
         return self._list(self.document.objects(designer_ids=designer_id))
+
+    def find_by_designer_ids(self, designer_ids: list[UUID]) -> list[Collection]:
+        return self._list(self.document.objects(designer_ids__in=list(designer_ids)))
 
     def exists_by_brand_id(self, brand_id: UUID) -> bool:
         return self._exists({"brand_id": brand_id})
@@ -1121,13 +1139,8 @@ class RedisClusterStatusRepository(ClusterStatusRepository):
 
 
 class RedisLogStoreRepository(LogStoreRepository):
-    """Журнал подій — Redis Stream logs:stream (останні CAPACITY записів, старіші витісняються);
-    id запису = час надходження в мс (з ним ≤ 0,5 с різниці з часом події), тож пошук за період —
-    це діапазон id без окремого індексу.
-    control:log-levels — рівні з інтерфейсу («<процес>|<логер>» -> рівень);
-    logs:services — час останнього сигналу кожного процесу.
-
-    Методи не логують через fashion.db.redis: інакше запис журналу породжував би новий запис."""
+    """logs:stream — журнал (останні CAPACITY записів), control:log-levels — рівні з інтерфейсу,
+    logs:services — час останнього сигналу процесів. Сам не логує, щоб не зациклитись."""
     STREAM = "logs:stream"
     LEVELS = "control:log-levels"
     SERVICES = "logs:services"

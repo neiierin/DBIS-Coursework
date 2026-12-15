@@ -1,4 +1,4 @@
-"""Версіоновані міграції схеми (розділ 13 звіту).
+"""Версіоновані міграції схеми.
 
 Кожна міграція — функція з унікальним id ("001_initial_schema"). Застосовані міграції
 записуються в колекцію schema_migrations тієї ж бази: id, опис, час, тривалість, результат.
@@ -90,7 +90,7 @@ MONGO_INDEXES: dict[str, list[IndexModel]] = {
                             name="collection_name")],
 }
 
-# Ключі шардування: див. розділ «Шардинг» у звіті
+# Ключі шардування
 # collections — хешований _id: картка колекції (get_by_id) іде на один шард, дані рівномірні.
 # garments    — хешований collection_id: усі моделі колекції на одному шарді,
 #               тому find_by_collection_id не опитує всі шарди.
@@ -221,12 +221,32 @@ def _m004_search_index_versions(ctx: MigrationContext) -> str:
     return "перенесено в нові індекси: " + ", ".join(f"{n} {c}" for n, c in counts.items())
 
 
+def _m005_list_order(ctx: MigrationContext) -> str:
+    # created_at є лише в нових документах: старі (null) ідуть після них, між собою — за _id
+    for name in ("designers", "brands"):
+        ctx.db[name].create_indexes([
+            IndexModel([("created_at", DESCENDING), ("_id", ASCENDING)], name="created_desc"),
+            IndexModel([("name", ASCENDING)], name="name_uk", collation={"locale": "uk"}),
+        ])
+    return "designers, brands: індекси created_desc і name_uk (collation uk)"
+
+
+def _m006_collection_order(ctx: MigrationContext) -> str:
+    ctx.db.collections.create_indexes([
+        IndexModel([("year", DESCENDING), ("_id", ASCENDING)], name="year_id"),
+        IndexModel([("season", ASCENDING), ("year", DESCENDING), ("_id", ASCENDING)], name="season_year_id"),
+    ])
+    return "collections: індекси year_id і season_year_id"
+
+
 MIGRATIONS: list[Migration] = [
     Migration("001_initial_schema", "Колекції, $jsonSchema, індекси, ключі шардування", _m001_initial_schema),
     Migration("002_document_version", "Поле version для оптимістичного блокування", _m002_document_version),
     Migration("003_projection_outbox", "Черга проєкцій (transactional outbox)", _m003_projection_outbox),
     Migration("004_search_index_versions", "Індекси Elasticsearch через аліаси, зовнішні версії",
               _m004_search_index_versions),
+    Migration("005_list_order", "Порядок списків: спершу нові, за українською абеткою", _m005_list_order),
+    Migration("006_collection_order", "Колекції в межах року — за id", _m006_collection_order),
 ]
 
 

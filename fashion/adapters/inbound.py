@@ -3,11 +3,18 @@ import logging
 import random
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
-from fashion.application.dto import *  # noqa: F401,F403
+from fashion.application.dto import (
+    DesignerCardDto, BrandCreateDto, BrandDetailsDto, BrandDto, ClusterStatusDto, CollectionCreateDto,
+    CollectionDetailsDto, CollectionDto, CollectionFilterDto, DesignerCreateDto,
+    DesignerDetailsDto, DesignerDto, GarmentCreateDto, GarmentDetailsDto, GarmentDto,
+    GenerationBatchDto, LogLevelDto, LogQueryDto, LogSearchResultDto, LogSettingsDto,
+    MapReduceResultDto, MonitorStatsDto, RecommendationDto, SearchRequestDto, SearchResultDto,
+    ShardDistributionDto, WorkerRatesDto,
+)
 from fashion.application.errors import NotFoundError, ValidationFailedError
 from fashion.application.ports_in import (
     AnalyticsUseCase, BrandUseCase, ClusterUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
@@ -28,8 +35,8 @@ class BrandController:
     def get(self, brand_id: UUID) -> BrandDetailsDto:                       # GET    /api/brands/{id}
         return self._facade.get_brand(brand_id)
 
-    def list(self, page: int = 0, size: int = 20) -> list[BrandDto]:        # GET    /api/brands
-        return self._facade.list_brands(page, size)
+    def list(self, page: int = 0, size: int = 20, order: str = "new") -> list[BrandDto]:  # GET /api/brands
+        return self._facade.list_brands(page, size, order)
 
     # PUT /api/brands/{id}; version — із заголовка If-Match (оптимістичне блокування)
     def update(self, brand_id: UUID, dto: BrandCreateDto, version: int | None = None) -> BrandDto:
@@ -49,8 +56,8 @@ class DesignerController:
     def get(self, designer_id: UUID) -> DesignerDetailsDto:                 # GET    /api/designers/{id}
         return self._facade.get_designer(designer_id)
 
-    def list(self, page: int = 0, size: int = 20) -> list[DesignerDto]:     # GET    /api/designers
-        return self._facade.list_designers(page, size)
+    def list(self, page: int = 0, size: int = 20, order: str = "new") -> list[DesignerCardDto]:
+        return self._facade.list_designers(page, size, order)
 
     def update(self, designer_id: UUID, dto: DesignerCreateDto,            # PUT /api/designers/{id}
                version: int | None = None) -> DesignerDto:
@@ -165,12 +172,48 @@ class LogController:
 
 
 #Генератор даних
-_FIRST_NAMES = ["Олена", "Андрій", "Марта", "Іван", "Софія", "Тарас", "Ірина", "Богдан", "Анна",
-                "Максим", "Дарина", "Остап", "Ліна", "Назар", "Вероніка", "Роман", "Христина",
-                "Данило", "Уляна", "Ярослав", "Зоряна", "Мирон"]
-_LAST_NAMES = ["Коваль", "Мельник", "Бондар", "Ткачук", "Шевчук", "Кравець", "Олійник", "Лисенко",
+# Ім'я + по батькові + прізвище: 2 × 40 × 30 × 82 ≈ 197 000 різних поєднань
+# (раніше 22 × 18 = 396 — на 300 тис. дизайнерів кожне ім'я повторювалось ≈800 разів)
+_FEMALE_NAMES = ["Олена", "Марта", "Софія", "Ірина", "Анна", "Дарина", "Ліна", "Вероніка", "Христина",
+                 "Уляна", "Зоряна", "Оксана", "Наталія", "Тетяна", "Юлія", "Катерина", "Ольга", "Мар'яна",
+                 "Галина", "Людмила", "Соломія", "Ярина", "Злата", "Мирослава", "Богдана", "Леся",
+                 "Василина", "Надія", "Віра", "Любов", "Олеся", "Аліна", "Діана", "Єва", "Інна", "Лілія",
+                 "Поліна", "Таїсія", "Устина", "Емілія"]
+_MALE_NAMES = ["Андрій", "Іван", "Тарас", "Богдан", "Максим", "Остап", "Назар", "Роман", "Данило",
+               "Ярослав", "Мирон", "Олег", "Петро", "Микола", "Василь", "Сергій", "Олександр", "Юрій",
+               "Віктор", "Володимир", "Михайло", "Степан", "Дмитро", "Павло", "Олексій", "Євген", "Ігор",
+               "Антон", "Артем", "Захар", "Святослав", "Орест", "Лук'ян", "Марко", "Тимофій", "Кирило",
+               "Всеволод", "Гліб", "Ілля", "Нестор"]
+_PATRONYMICS = [("Іванович", "Іванівна"), ("Петрович", "Петрівна"), ("Андрійович", "Андріївна"),   # (ч., ж.)
+                ("Олегович", "Олегівна"), ("Миколайович", "Миколаївна"), ("Васильович", "Василівна"),
+                ("Сергійович", "Сергіївна"), ("Олександрович", "Олександрівна"), ("Юрійович", "Юріївна"),
+                ("Вікторович", "Вікторівна"), ("Володимирович", "Володимирівна"),
+                ("Михайлович", "Михайлівна"), ("Степанович", "Степанівна"), ("Богданович", "Богданівна"),
+                ("Тарасович", "Тарасівна"), ("Романович", "Романівна"), ("Ярославович", "Ярославівна"),
+                ("Дмитрович", "Дмитрівна"), ("Григорович", "Григорівна"), ("Остапович", "Остапівна"),
+                ("Павлович", "Павлівна"), ("Олексійович", "Олексіївна"), ("Євгенович", "Євгенівна"),
+                ("Ігорович", "Ігорівна"), ("Максимович", "Максимівна"), ("Антонович", "Антонівна"),
+                ("Леонідович", "Леонідівна"), ("Анатолійович", "Анатоліївна"),
+                ("Валерійович", "Валеріївна"), ("Федорович", "Федорівна")]
+_LAST_NAMES = ["Коваль", "Мельник", "Бондар", "Ткачук", "Шевчук", "Кравець", "Олійник", "Лисенко",   # не змінюються за родом
                "Гончар", "Савчук", "Литвин", "Мороз", "Руденко", "Ярош", "Кушнір", "Захарченко",
-               "Павлюк", "Гнатюк"]
+               "Павлюк", "Гнатюк", "Шевченко", "Бойко", "Ткаченко", "Кравченко", "Коваленко", "Бондаренко",
+               "Олійченко", "Марченко", "Поліщук", "Левченко", "Клименко", "Петренко", "Мельничук",
+               "Гаврилюк", "Кузьменко", "Пономаренко", "Вакуленко", "Демченко", "Костенко", "Лук'яненко",
+               "Тимошенко", "Харченко", "Сидоренко", "Остапчук", "Романюк", "Семенюк", "Дячук", "Мартинюк",
+               "Стасюк", "Федорук", "Юрчук", "Головко", "Довженко", "Зінченко", "Іваненко", "Карпенко",
+               "Лозенко", "Мазур", "Назаренко", "Онищук", "Приходько", "Рибак", "Скрипник", "Тесля",
+               "Усенко", "Филипчук", "Хоменко", "Цимбал", "Чорновол", "Шаповал", "Щербак", "Яковенко",
+               "Білик", "Вовк", "Гуцул", "Дорош", "Жук", "Заєць", "Кобзар", "Лелека", "Нечай", "Сірко",
+               "Верес", "Панчук"]
+
+
+def person_name(r: random.Random) -> tuple[str, bool]:
+    """Повне ім'я «Ім'я По батькові Прізвище» і чи це жінка (для «дизайнер»/«дизайнерка»)."""
+    female = r.random() < 0.5
+    first = r.choice(_FEMALE_NAMES if female else _MALE_NAMES)
+    patronymic = r.choice(_PATRONYMICS)[1 if female else 0]
+    return f"{first} {patronymic} {r.choice(_LAST_NAMES)}", female
 _STYLES = ["мінімалізм", "авангард", "стрітвір", "класика", "бохо", "романтичний", "спортивний",
            "гранж", "футуризм", "етно", "екостиль", "преп"]
 _SCHOOLS = ["КНУТД", "Central Saint Martins", "Королівська академія мистецтв в Антверпені",
@@ -191,9 +234,34 @@ _SILHOUETTES = ["оверсайз", "приталений силует", "А-с�
                 "вільні драпування"]
 _AWARDS = ["Fashion Scout Ukraine", "LVMH Prize (півфінал)", "Best Young Designer UFW",
            "Woolmark Prize (номінація)", "Vogue Ukraine Talents"]
-_BRAND_PREFIXES = ["Atelier", "Maison", "Studio", "House of", "Casa", "Bureau"]
+_BRAND_PREFIXES = ["Atelier", "Maison", "Studio", "House of", "Casa", "Bureau", "Label", "Workshop",
+                   "Collective", "Projekt", "Edition", "Salon"]
 _BRAND_WORDS = ["Lumen", "Verba", "Nord", "Siver", "Kalyna", "Sol", "Ora", "Tysa", "Zoria", "Vesna",
-                "Polyn", "Dnipro", "Mlyn", "Hata", "Ruta", "Bereh", "Iskra", "Lada"]
+                "Polyn", "Dnipro", "Mlyn", "Hata", "Ruta", "Bereh", "Iskra", "Lada", "Hory", "Stepy",
+                "Vyshnia", "Lelia", "Svit", "Dzvin", "Volia", "Mriia", "Krona", "Lys", "Topol", "Yasen",
+                "Oliia", "Zlato", "Sriblo", "Pole", "Nebo", "Rika", "Hai", "Luh", "Sad",
+                "Ozero", "Kvit", "Barva", "Rosa", "Inei", "Svitanok", "Pryboi", "Hrim", "Viter", "Lileia",
+                "Dub", "Bilyi", "Holub", "Zhuravel", "Sokil", "Kalyta", "Mak", "Chaika", "Zhyto", "Kozak"]
+_BRAND_SUFFIXES = ["Couture", "Studio", "Atelier", "& Co", "Lab", "Line", "Wear", "Kyiv", "Lviv",
+                   "Odesa", "Paris", "Milano"]
+_TRANSLIT = str.maketrans({"а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ie",
+                           "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "i", "й": "i", "к": "k", "л": "l",
+                           "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+                           "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ь": "",
+                           "ю": "iu", "я": "ia", "'": ""})
+
+
+def make_brand_name(r: random.Random) -> str:
+    """Назва бренду в одному з п'яти шаблонів: ≈6 800 різних (раніше 6 × 18 = 108)."""
+    word, other = r.sample(_BRAND_WORDS, 2)
+    surname = r.choice(_LAST_NAMES).lower().translate(_TRANSLIT).capitalize()
+    return r.choice([
+        f"{r.choice(_BRAND_PREFIXES)} {word}",            # Maison Kalyna
+        f"{word} {r.choice(_BRAND_SUFFIXES)}",            # Kalyna Couture
+        f"{word} {other}",                                # Nord Vesna
+        f"{r.choice(_BRAND_PREFIXES)} {surname}",         # Atelier Kovalenko
+        f"{surname} {r.choice(_BRAND_SUFFIXES)}",         # Kovalenko Studio
+    ])
 _TITLE_ADJECTIVES = ["Тихий", "Північний", "Світлий", "Нічний", "Земний", "Срібний", "Вільний",
                      "Кам'яний", "Морський", "Ранковий", "Лляний", "Степовий", "Оксамитовий",
                      "Туманний", "Золотий", "Міський", "Дикий", "Прозорий", "Глибокий", "Теплий",
@@ -260,6 +328,7 @@ class DataGenerator:
         self._workers = workers
         self._random = random.Random(seed)
         self._designer_ids = _Recent()
+        self._without_collections = deque(maxlen=20_000)   # нові дизайнери, ще без колекцій
         self._brands = _Recent()          # (id, назва)
         self._collection_ids = _Recent()
         self.created: Counter[str] = Counter()
@@ -391,10 +460,10 @@ class DataGenerator:
 
     def _generate_designer(self, batch: GenerationBatchDto) -> None:
         r = self._random
-        name = f"{r.choice(_FIRST_NAMES)} {r.choice(_LAST_NAMES)}"
+        name, female = person_name(r)
         style = r.choice(_STYLES)
         biography = (
-            f"{name} — дизайнер(ка) у стилі «{style}». Навчання: {r.choice(_SCHOOLS)}. "
+            f"{name} — {'дизайнерка' if female else 'дизайнер'} у стилі «{style}». Навчання: {r.choice(_SCHOOLS)}. "
             f"Власна студія у {r.choice(_CITIES)} з {r.randint(2005, 2024)} року. "
             f"Ключова тема робіт — {r.choice(_THEMES)}; улюблена техніка — {r.choice(_TECHNIQUES)}. "
             f"Покази на {r.choice(_SHOWS)}, відзнака {r.choice(_AWARDS)}."
@@ -402,11 +471,12 @@ class DataGenerator:
         designer = DesignerDto(id=uuid4(), name=name, biography=biography, style=style)
         batch.designers.append(designer)
         self._designer_ids.add(designer.id)
+        self._without_collections.append(designer.id)
         self.created["designer"] += 1
 
     def _generate_brand(self, batch: GenerationBatchDto) -> None:
         r = self._random
-        brand = BrandDto(id=uuid4(), name=f"{r.choice(_BRAND_PREFIXES)} {r.choice(_BRAND_WORDS)}",
+        brand = BrandDto(id=uuid4(), name=make_brand_name(r),
                          head_designer_id=self._designer_ids.choice(r),
                          style_category=r.choice(_STYLES))
         batch.brands.append(brand)
@@ -421,6 +491,9 @@ class DataGenerator:
         theme, style = r.choice(_THEMES), r.choice(_STYLES)
         materials = r.sample(_MATERIALS, 2)
         designer_ids = self._designer_ids.sample(r, r.randint(1, min(3, len(self._designer_ids))))
+        if self._without_collections:   # кожен новий дизайнер отримує хоча б одну колекцію
+            first = self._without_collections.popleft()
+            designer_ids = [first] + [d for d in designer_ids if d != first][:2]
         concept = (
             f"Колекція «{title}» досліджує тему «{theme}» через стиль «{style}». "
             f"Основні матеріали — {materials[0]} і {materials[1]}, палітра — {r.choice(_PALETTES)}. "

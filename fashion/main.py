@@ -6,6 +6,7 @@
     python -m fashion.main generate [--count N] [--rate R] [--seed S]   разова генерація N записів
     python -m fashion.main queries                     усі запити до MongoDB на живих даних
     python -m fashion.main reindex                     перебудувати Elasticsearch і Neo4j з MongoDB
+    python -m fashion.main rename-designers            нові імена дизайнерам старого формату
     python -m fashion.main migrate [--status]          застосувати міграції схеми / показати журнал
     python -m fashion.main transfer --target-uri URI   онлайн-перенесення бази на інший сервер
     python -m fashion.main benchmark [--docs N]        запис: один шард проти трьох
@@ -20,20 +21,21 @@ GENERATOR_RATE, READER_RATE.
 import argparse
 import logging
 import os
+import random
 import signal
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from neo4j import GraphDatabase
-from pymongo import MongoClient
+from pymongo import MongoClient, UpdateOne
 from pymongo.database import Database
 
 from fashion.adapters.inbound import (
     AnalyticsController, BrandController, ClusterController, CollectionController, DataGenerator,
     DesignerController, LogController, MonitorController, RecommendationController, SearchController,
-    ShadowReader,
+    ShadowReader, person_name,
 )
 from fashion.adapters.migrations import MigrationContext, MigrationRunner, is_sharded_cluster
 from fashion.adapters.outbound import (
@@ -221,7 +223,7 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
     garments = GarmentInformationService(garment_repo, collection_repo, unit_of_work)
     collaboration = CollaborationService(designer_repo, collection_repo, graph)
     recommendation = BrandRecommendationService(recommendation_graph, brand_repo, garment_repo)
-    # Генератор за замовчуванням пише без розподілених транзакцій (ідемпотентно, розділ 15 звіту)
+    # Генератор за замовчуванням пише без розподілених транзакцій (ідемпотентно)
     generation_uow = (unit_of_work if settings.generator_transactions
                       else MongoUnitOfWork(client, enabled=False))
     generation = DataGenerationService(designer_repo, brand_repo, collection_repo, garment_repo, projector,
@@ -276,7 +278,7 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
 
 
 def reindex(app: Application) -> None:
-    """Перебудовує моделі читання (Elasticsearch, Neo4j) з MongoDB — джерела істини (розділ 4 звіту)."""
+    """Перебудовує моделі читання (Elasticsearch, Neo4j) з MongoDB — джерела істини."""
     if app.search_index is None and app.graph is None:
         log.error("ES_URL і NEO4J_URI не задано — перебудовувати нічого")
         return
@@ -287,6 +289,28 @@ def reindex(app: Application) -> None:
             app.projector.project(**{name: batch}, strict=True, invalidate_cache=False)
             totals[name] += len(batch)
         log.info("Перебудовано %s: %d", name, totals[name])
+    app.projector.invalidate_search_cache()
+
+
+def rename_designers(app: Application) -> None:
+    """«Ім'я Прізвище» -> «Ім'я По батькові Прізвище» (ім'я залежить від id, тож повтор нічого не змінить)."""
+    total = 0
+    for batch in app.designer_repository.iterate_all(1000):
+        updates, renamed = [], []
+        for d in batch:
+            if len(d.name.split()) != 2:
+                continue
+            name, female = person_name(random.Random(d.id.int))
+            bio = d.biography.replace(d.name, name, 1)
+            bio = bio.replace("дизайнер(ка)", "дизайнерка" if female else "дизайнер", 1)
+            updates.append(UpdateOne({"_id": d.id}, {"$set": {"name": name, "biography": bio},
+                                                     "$inc": {"version": 1}}))
+            renamed.append(replace(d, name=name, biography=bio, version=d.version + 1))
+        if updates:
+            app.db.designers.bulk_write(updates, ordered=False)
+            app.projector.project(designers=renamed, strict=True, invalidate_cache=False)
+            total += len(updates)
+            log.info("Перейменовано %d", total)
     app.projector.invalidate_search_cache()
 
 
@@ -381,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     reader.add_argument("--threads", type=int, default=16)
     commands.add_parser("queries", help="виконати всі запити до MongoDB і вивести результат")
     commands.add_parser("reindex", help="перебудувати Elasticsearch і Neo4j з MongoDB")
+    commands.add_parser("rename-designers", help="нові імена дизайнерам старого формату")
     migrate = commands.add_parser("migrate", help="застосувати міграції схеми")
     migrate.add_argument("--status", action="store_true", help="лише показати журнал міграцій")
     transfer = commands.add_parser("transfer", help="онлайн-перенесення бази на інший сервер")
@@ -441,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
             run_queries(app)
         elif args.command == "reindex":
             reindex(app)
+        elif args.command == "rename-designers":
+            rename_designers(app)
         elif args.command == "migrate":
             if not args.status:
                 applied = app.migrations.migrate()

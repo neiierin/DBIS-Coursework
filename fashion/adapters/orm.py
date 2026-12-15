@@ -19,14 +19,22 @@
 живе тут, в адаптері, як і належить гексагональній архітектурі.
 """
 from dataclasses import fields
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 import mongoengine
-from mongoengine import Document, IntField, ListField, StringField, UUIDField
+from mongoengine import DateTimeField, Document, IntField, ListField, StringField, UUIDField
 
 from fashion.domain.models import SEASONS, Brand, Collection, Designer, Garment
 
 ALIAS = "default"
+
+UK_COLLATION = {"locale": "uk"}   # сортування імен за українською абеткою (І після И, а не перед А)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 _COMMON_META = {
     "strict": False,              # службові поля (_ref_writes) і поля з майбутніх версій схеми не заважають
@@ -41,6 +49,7 @@ class DesignerDocument(Document):
     biography = StringField(required=True)
     style = StringField(required=True, min_length=1)
     version = IntField(min_value=1, default=1)
+    created_at = DateTimeField(default=_now)   # лише в БД (порядок «спершу нові»), не в домені
 
 
 class BrandDocument(Document):
@@ -50,6 +59,7 @@ class BrandDocument(Document):
     head_designer_id = UUIDField(required=True, binary=True)
     style_category = StringField(required=True, min_length=1)
     version = IntField(min_value=1, default=1)
+    created_at = DateTimeField(default=_now)
 
 
 class CollectionDocument(Document):

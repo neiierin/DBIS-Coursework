@@ -1,12 +1,6 @@
-"""Керування відмовами для демонстрації: вимкнути / ввімкнути «сервер» (усі контейнери з міткою
-fashion.node=<вузол>) або окремий контейнер — кнопками на сторінці «Кластер».
+"""Вимкнення і ввімкнення вузлів (node1..node4) та окремих контейнерів через Docker API.
 
-    python -m fashion.chaos            HTTP на :8001; nginx віддає його як /api/chaos/*
-
-Працює через Docker Engine API (сокет /var/run/docker.sock змонтовано лише в цей контейнер).
-Тому сервіс живе окремо від вебвузлів: вимкнення node1 зупиняє web, але не сам пульт.
-Дозволено лише контейнери цього проєкту на вузлах node1..node4; балансувальник (edge) і сам
-пульт зупинити не можна. Призначено для локального стенда, не для робочого середовища.
+    python -m fashion.chaos      HTTP на :8001, через nginx — /api/chaos/*
 """
 import logging
 import os
@@ -49,7 +43,7 @@ class Docker:
 
 
 def create_app(docker: Docker) -> FastAPI:
-    app = FastAPI(title="Fashion DBIS — керування відмовами")
+    app = FastAPI(title="МОДА11 — керування відмовами")
 
     def allowed(name: str) -> dict:
         found = next((c for c in docker.containers() if c["name"] == name), None)

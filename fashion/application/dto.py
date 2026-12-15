@@ -37,6 +37,12 @@ class DesignerDetailsDto:
     collaborations: list[CollaborationDto] = field(default_factory=list)
 
 
+@dataclass
+class DesignerCardDto:   # рядок списку дизайнерів: дизайнер і його колекції
+    designer: DesignerDto
+    collections: list["CollectionDto"] = field(default_factory=list)
+
+
 #Brand
 @dataclass
 class BrandCreateDto:

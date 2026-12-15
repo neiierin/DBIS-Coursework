@@ -1,5 +1,8 @@
 """Модульні тести без БД: нормалізація пошукових запитів, reduce, мапери."""
+import random
 from uuid import uuid4
+
+from fashion.adapters.inbound import make_brand_name, person_name
 
 from fashion.application.dto import (
     CollectionDto, SearchRequestDto, ShardMapResultDto,
@@ -49,3 +52,12 @@ def test_mapper_roundtrip_keeps_ids():
     dto = CollectionDto(uuid4(), "Назва", "FW", 2024, "к", "п", "https://x", uuid4(), [uuid4()])
     entity = CollectionMapper.from_dto(dto)
     assert CollectionMapper.to_dto(entity) == dto
+
+
+def test_generated_names_are_varied():
+    r = random.Random(1)
+    people = [person_name(r) for _ in range(5000)]
+    assert len({name for name, _ in people}) > 4900
+    for name, female in people:
+        assert name.split()[1].endswith("вна" if female else "вич")
+    assert len({make_brand_name(r) for _ in range(5000)}) > 2500

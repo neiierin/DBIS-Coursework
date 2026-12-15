@@ -11,12 +11,12 @@ from uuid import UUID, uuid4
 
 from fashion.application.dto import (
     BrandCreateDto, BrandDto, ClusterComponentDto, ClusterStatusDto, CollaborationDto,
-    CollectionCreateDto, CollectionDto, CollectionFilterDto, DesignerCreateDto, DesignerDto,
-    GarmentCreateDto, GarmentDto, GenerationBatchDto, LogEntryDto, LogLevelDto, LogQueryDto,
-    LogSearchResultDto, LogServiceDto, LogSettingsDto, MapReduceResultDto, MaterialStatDto,
-    MonitorStatsDto, OutboxEntryDto, RateSampleDto, SearchHitDto, SearchLogEntryDto,
-    SearchRequestDto, SearchResultDto, ShardDistributionDto, ShardMapResultDto, ShardSummaryDto,
-    SimilarBrandDto, WorkerRatesDto,
+    CollectionCreateDto, CollectionDto, CollectionFilterDto, DesignerCardDto, DesignerCreateDto,
+    DesignerDto, GarmentCreateDto, GarmentDto, GenerationBatchDto, LogEntryDto, LogLevelDto,
+    LogQueryDto, LogSearchResultDto, LogServiceDto, LogSettingsDto, MapReduceResultDto,
+    MaterialStatDto, MonitorStatsDto, OutboxEntryDto, RateSampleDto, SearchHitDto,
+    SearchLogEntryDto, SearchRequestDto, SearchResultDto, ShardDistributionDto,
+    ShardMapResultDto, ShardSummaryDto, SimilarBrandDto, WorkerRatesDto,
 )
 from fashion.application.errors import (
     DependencyUnavailableError, DuplicateIdError, IntegrityViolationError, NotFoundError,
@@ -147,11 +147,8 @@ class ReadModelProjector:
     BREAKER_SECONDS = 15.0   # стільки після збою сховище не викликається з шляху запиту
 
     def _guarded(self, store: str, strict: bool, call) -> None:
-        """Запобіжник (circuit breaker): після збою сховища запити користувачів BREAKER_SECONDS
-        його не чекають — проєкція одразу лишається в outbox. Без цього кожен запис через API
-        під час відмови Neo4j тривав ≈8 с (тайм-аут з'єднання + повтори драйвера), а одразу
-        після його старту — до 19 с. strict=True (фонове відновлення, reindex) викликає
-        сховище завжди: так перевіряється, чи воно повернулося, і запобіжник знімається."""
+        """Після збою сховище BREAKER_SECONDS не викликається з запитів користувачів: зміна
+        одразу лишається в outbox. strict=True (відновлення, reindex) викликає його завжди."""
         if not strict and time.monotonic() < self._open_until.get(store, 0.0):
             raise DependencyUnavailableError(f"{store}: запобіжник відкрито після недавнього збою")
         try:
@@ -222,7 +219,7 @@ class ReadModelProjector:
         Черга обмежена (BACKGROUND_QUEUE пакетів), і запис у неї не блокується: якщо моделі
         читання не встигають або недоступні, пакет у чергу не ставиться — його проєкцію
         пізніше виконає відновлення з outbox (запис уже лежить у MongoDB). Так відмова
-        Elasticsearch/Neo4j не зупиняє запис, а лише збільшує затримку пошуку (розділ 12.6)."""
+        Elasticsearch/Neo4j не зупиняє запис, а лише збільшує затримку пошуку."""
         if self._background is None:
             with self._background_lock:
                 if self._background is None:
@@ -309,8 +306,8 @@ class BrandInformationService:
     def get_by_ids(self, brand_ids: list[UUID]) -> list[BrandDto]:
         return [BrandMapper.to_dto(b) for b in self._brands.get_by_ids(brand_ids)]
 
-    def get_all(self, page: int, size: int) -> list[BrandDto]:
-        return [BrandMapper.to_dto(b) for b in self._brands.get_all(page, size)]
+    def get_all(self, page: int, size: int, order: str | None = None) -> list[BrandDto]:
+        return [BrandMapper.to_dto(b) for b in self._brands.get_all(page, size, order)]
 
     def find_by_style(self, style_category: str) -> list[BrandDto]:
         return [BrandMapper.to_dto(b) for b in self._brands.find_by_style_category(style_category)]
@@ -367,8 +364,13 @@ class DesignerInformationService:
     def get_by_ids(self, designer_ids: list[UUID]) -> list[DesignerDto]:
         return [DesignerMapper.to_dto(d) for d in self._designers.get_by_ids(designer_ids)]
 
-    def get_all(self, page: int, size: int) -> list[DesignerDto]:
-        return [DesignerMapper.to_dto(d) for d in self._designers.get_all(page, size)]
+    def get_all(self, page: int, size: int, order: str | None = None) -> list[DesignerCardDto]:
+        designers = self._designers.get_all(page, size, order)
+        by_designer = defaultdict(list)
+        for c in self._collections.find_by_designer_ids([d.id for d in designers]):
+            for designer_id in c.designer_ids:
+                by_designer[designer_id].append(CollectionMapper.to_dto(c))
+        return [DesignerCardDto(DesignerMapper.to_dto(d), by_designer[d.id]) for d in designers]
 
     def update(self, designer_id: UUID, dto: DesignerCreateDto,
                expected_version: int | None = None) -> DesignerDto:
@@ -719,7 +721,7 @@ class ShardMapReduceService:
 
 #Запис згенерованих даних
 class DataGenerationService:
-    """Запис пакета генератора, два режими (розділ 15 звіту).
+    """Запис пакета генератора, два режими.
 
     1. Без транзакцій (за замовчуванням, GENERATOR_TRANSACTIONS=0) — ідемпотентний запис
        «принаймні один раз»: спершу запис outbox (щоб проєкція не загубилась, якщо процес
@@ -731,7 +733,7 @@ class DataGenerationService:
        Можливий тимчасовий «неповний» пакет (колекція вже є, моделей ще немає) — до повтору.
     2. У транзакції (GENERATOR_TRANSACTIONS=1): пакет атомарний, але при тисячах розподілених
        транзакцій за секунду координатор двофазної фіксації періодично зупиняє запис
-       на 60–90 с (виміряно, розділ 15), тому цей режим лишено для API й невеликих швидкостей.
+       на 60–90 с (виміряно), тому цей режим лишено для API й невеликих швидкостей.
     """
     def __init__(self, designer_repository: DesignerRepository,
                  brand_repository: BrandRepository,
@@ -988,13 +990,7 @@ class MonitoringService:
 
 # ---------- Журнал подій ----------
 class LogService:
-    """Пошук по спільному журналу всіх процесів і керування рівнями логерів.
-
-    Рівні, задані тут, зберігаються в Redis; кожен процес перечитує їх раз на 2 с і застосовує
-    до своїх логерів (LogLevelWatcher), тож зміна діє без перезапуску на всіх вузлах.
-    Пошук іде від нових записів до старих частинами по SCAN_CHUNK і зупиняється, щойно
-    знайдено limit збігів, — так пошук рідкісної помилки не тягне весь журнал за раз.
-    """
+    """Пошук по спільному журналу і керування рівнями логерів (діють без перезапуску)."""
     LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
     LOGGERS = ("fashion", "fashion.db", "fashion.db.mongo", "fashion.db.elasticsearch", "fashion.db.neo4j",
                "fashion.db.redis", "fashion.web", "fashion.services", "fashion.generator", "fashion.reader",

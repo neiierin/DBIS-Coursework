@@ -1,7 +1,14 @@
 from abc import ABC, abstractmethod
 from uuid import UUID
 
-from fashion.application.dto import *  # noqa: F401,F403
+from fashion.application.dto import (
+    DesignerCardDto, BrandCreateDto, BrandDetailsDto, BrandDto, ClusterStatusDto, CollectionCreateDto,
+    CollectionDetailsDto, CollectionDto, CollectionFilterDto, DesignerCreateDto,
+    DesignerDetailsDto, DesignerDto, GarmentCreateDto, GarmentDetailsDto, GarmentDto,
+    GenerationBatchDto, LogLevelDto, LogQueryDto, LogSearchResultDto, LogSettingsDto,
+    MapReduceResultDto, MonitorStatsDto, RecommendationDto, SearchRequestDto, SearchResultDto,
+    ShardDistributionDto, WorkerRatesDto,
+)
 
 
 class DesignerUseCase(ABC):
@@ -10,7 +17,7 @@ class DesignerUseCase(ABC):
     @abstractmethod
     def get_designer(self, designer_id: UUID) -> DesignerDetailsDto: ...
     @abstractmethod
-    def list_designers(self, page: int, size: int) -> list[DesignerDto]: ...
+    def list_designers(self, page: int, size: int, order: str = "new") -> list[DesignerCardDto]: ...
     @abstractmethod
     def update_designer(self, designer_id: UUID, dto: DesignerCreateDto,
                    expected_version: int | None = None) -> DesignerDto: ...
@@ -24,7 +31,7 @@ class BrandUseCase(ABC):
     @abstractmethod
     def get_brand(self, brand_id: UUID) -> BrandDetailsDto: ...
     @abstractmethod
-    def list_brands(self, page: int, size: int) -> list[BrandDto]: ...
+    def list_brands(self, page: int, size: int, order: str = "new") -> list[BrandDto]: ...
     @abstractmethod
     def update_brand(self, brand_id: UUID, dto: BrandCreateDto,
                    expected_version: int | None = None) -> BrandDto: ...

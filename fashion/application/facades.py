@@ -1,7 +1,14 @@
 import time
 from uuid import UUID
 
-from fashion.application.dto import *  # noqa: F401,F403
+from fashion.application.dto import (
+    DesignerCardDto, BrandCreateDto, BrandDetailsDto, BrandDto, ClusterStatusDto, CollectionCreateDto,
+    CollectionDetailsDto, CollectionDto, CollectionFilterDto, DesignerCreateDto,
+    DesignerDetailsDto, DesignerDto, GarmentCreateDto, GarmentDetailsDto, GarmentDto,
+    GenerationBatchDto, LogLevelDto, LogQueryDto, LogSearchResultDto, LogSettingsDto,
+    MapReduceResultDto, MonitorStatsDto, RecommendationDto, SearchRequestDto, SearchResultDto,
+    ShardDistributionDto, WorkerRatesDto,
+)
 from fashion.application.ports_in import (
     AnalyticsUseCase, ClusterUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
     LogUseCase, MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
@@ -30,8 +37,8 @@ class DesignerFacade(DesignerUseCase):
             collaborations=self._collaboration.get_collaborations(designer_id),
         )
 
-    def list_designers(self, page: int, size: int) -> list[DesignerDto]:
-        return self._information.get_all(page, size)
+    def list_designers(self, page: int, size: int, order: str = "new") -> list[DesignerCardDto]:
+        return self._information.get_all(page, size, order)
 
     def update_designer(self, designer_id: UUID, dto: DesignerCreateDto,
                    expected_version: int | None = None) -> DesignerDto:
@@ -61,8 +68,8 @@ class BrandFacade(BrandUseCase):
             collections=self._collections.get_by_brand(brand_id),
         )
 
-    def list_brands(self, page: int, size: int) -> list[BrandDto]:
-        return self._information.get_all(page, size)
+    def list_brands(self, page: int, size: int, order: str = "new") -> list[BrandDto]:
+        return self._information.get_all(page, size, order)
 
     def update_brand(self, brand_id: UUID, dto: BrandCreateDto,
                    expected_version: int | None = None) -> BrandDto:

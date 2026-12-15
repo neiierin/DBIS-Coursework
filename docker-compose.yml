@@ -1,4 +1,4 @@
-# Середовище з реплікацією (розділ 12 звіту). Кожен контейнер має мітку fashion.node — «сервер»,
+# Середовище з реплікацією. Кожен контейнер має мітку fashion.node — «сервер»,
 # на якому він живе. Зупинка всіх контейнерів одного вузла імітує вимкнення сервера:
 #
 #   docker compose up -d                       усе; панель керування — http://localhost:8000/#/monitor,
@@ -13,7 +13,7 @@
 #   docker compose --profile migration up -d mongo-target                    сервер-ціль для перенесення
 #   docker compose run --rm tools python -m fashion.main transfer --target-uri mongodb://mongo-target:27017
 #   docker compose run --rm tests              автоматизовані тести (pytest)
-#   docker compose --profile demo up demo      перевірка Docker з розділу 2 звіту
+#   docker compose --profile demo up demo      перевірка образу
 #   docker compose down                        зупинити (дані лишаються в томах, логи — у ./logs)
 #   LOG_CONFIG=fashion/config/logging.debug.json docker compose up -d web   логи рівня DEBUG
 #
@@ -450,7 +450,7 @@ services:
       ES_INDEX_PREFIX: test_          # окремі індекси Elasticsearch: test_collections, test_designers
     profiles: ["tools"]
 
-  demo:                           # перевірка Docker з розділу 2 звіту
+  demo:                           # перевірка образу
     <<: *app
     container_name: fashion-demo
     command: ["python", "-m", "fashion.docker_demo"]
@@ -462,7 +462,7 @@ services:
         condition: service_completed_successfully
     profiles: ["demo"]
 
-  # ---------- Міграція на інший сервер (розділ 13 звіту) ----------
+  # ---------- Міграція на інший сервер ----------
   mongo-target:                   # окремий сервер MongoDB (набір реплік з 1 члена), ціль перенесення
     image: mongo:7
     container_name: fashion-mongo-target
@@ -479,7 +479,7 @@ services:
     profiles: ["migration"]
 
 networks:
-  # Redis і Sentinel адресуються фіксованими IP. Причина (розділ 12.6 звіту): ім'я зупиненого
+  # Redis і Sentinel адресуються фіксованими IP. Причина: ім'я зупиненого
   # контейнера вбудований DNS Docker не знаходить, і кожна спроба його розв'язати триває ≈2,5 с.
   # Сентинел через ці затримки переходив у режим TILT і не виконував failover, а клієнти
   # чекали на DNS при кожному запиті. З IP-адресами failover не залежить від DNS.

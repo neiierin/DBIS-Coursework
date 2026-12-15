@@ -1,4 +1,4 @@
-"""Онлайн-перенесення бази MongoDB на інший сервер або в іншу базу (розділ 13 звіту).
+"""Онлайн-перенесення бази MongoDB на інший сервер або в іншу базу.
 
     python -m fashion.main transfer --target-uri mongodb://mongo-target:27017 [--target-db fashion]
 

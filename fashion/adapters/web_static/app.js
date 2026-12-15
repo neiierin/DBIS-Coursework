@@ -24,7 +24,7 @@ const FLOWS = {
     "BrandRecommendationService + *InformationService", "MongoGarmentRepository + Neo4jRecommendationRepository",
     "MongoDB + Neo4j"],
   designers: ["GET /api/designers", "DesignerController.list", "DesignerFacade",
-    "DesignerInformationService.get_all", "MongoDesignerRepository.get_all", "MongoDB (mongos)"],
+    "DesignerInformationService.get_all", "MongoDesignerRepository.get_all + MongoCollectionRepository.find_by_designer_ids", "MongoDB (mongos)"],
   designer: ["GET /api/designers/{id}", "DesignerController.get", "DesignerFacade.get_designer",
     "DesignerInformationService + CollaborationService", "MongoDesigner/CollectionRepository + Neo4jRelationRepository",
     "MongoDB + Neo4j"],
@@ -56,7 +56,12 @@ function showFlow(name, ms) {
 async function api(path, options) {
   const started = performance.now();
   const response = await fetch(path, options);
-  const body = response.status === 204 ? null : await response.json();
+  const text = response.status === 204 ? "" : await response.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch {
+    // nginx віддає HTML (502/504), коли вебвузол перезапускається або вимкнений
+    throw new Error(`сервер тимчасово недоступний (HTTP ${response.status}), спробуйте ще раз за кілька секунд`);
+  }
   if (!response.ok) throw new Error(body?.detail ? JSON.stringify(body.detail) : response.statusText);
   return { data: body, ms: performance.now() - started };
 }
@@ -89,14 +94,63 @@ const garmentLink = (g) => `<a href="#/garments/${g.id}">${esc(g.name)}</a>`;
 
 function collectionsTable(items) {
   return table(
-    [{ label: "Назва" }, { label: "Сезон" }, { label: "Рік", num: true }, { label: "Дизайнерів", num: true }],
-    items.map((c) => `<tr><td>${collectionLink(c)}</td><td>${season(c)}</td>
+    [{ label: "" }, { label: "Назва" }, { label: "Сезон" }, { label: "Рік", num: true }, { label: "Дизайнерів", num: true }],
+    items.map((c) => `<tr><td class="thumb">${coverSvg(c, "cover-thumb")}</td><td>${collectionLink(c)}</td><td>${season(c)}</td>
       <td class="num">${c.year}</td><td class="num">${c.designer_ids.length}</td></tr>`));
+}
+
+function collectionCards(items) {
+  if (!items.length) return `<p class="muted">Нічого не знайдено.</p>`;
+  return `<div class="cards">${items.map((c) => `
+    <a class="item-card" href="#/collections/${c.id}">
+      ${coverSvg(c)}
+      <div class="item-body"><b>${esc(c.title)}</b>
+        <span class="muted">${esc(seasonLabel(c.season))} ${c.year}</span></div>
+    </a>`).join("")}</div>`;
+}
+
+function designerCards(items) {
+  if (!items.length) return `<p class="muted">Нічого не знайдено.</p>`;
+  return `<div class="cards people">${items.map(({ designer: d, collections }) => `
+    <div class="item-card designer-card">
+      <a class="row-head" href="#/designers/${d.id}">${avatarSvg(d, 56)}
+        <div class="item-body"><b>${esc(d.name)}</b><span class="tag">${esc(d.style)}</span></div></a>
+      <div class="designer-work">
+        <span class="muted">${collections.length ? `Колекцій: ${collections.length}` : "Колекцій ще немає"}</span>
+        ${collections.slice(0, 3).map((c) => `<a class="work" href="#/collections/${c.id}">
+          ${coverSvg(c, "cover-mini")}<span>${esc(c.title)}</span><small>${esc(seasonLabel(c.season))} ${c.year}</small></a>`).join("")}
+        ${collections.length > 3 ? `<a class="more" href="#/designers/${d.id}">усі ${collections.length} →</a>` : ""}
+      </div>
+    </div>`).join("")}</div>`;
+}
+
+function brandCards(items) {
+  if (!items.length) return `<p class="muted">Нічого не знайдено.</p>`;
+  return `<div class="cards people">${items.map((b) => `
+    <a class="item-card row" href="#/brands/${b.id}">
+      ${brandSvg(b, 56)}
+      <div class="item-body"><b>${esc(b.name)}</b><span class="tag">${esc(b.style_category)}</span></div>
+    </a>`).join("")}</div>`;
+}
+
+function garmentCards(items, empty = "Моделей одягу немає.") {
+  if (!items.length) return `<p class="muted">${esc(empty)}</p>`;
+  return `<div class="cards garments">${items.map((g) => `
+    <a class="item-card" href="#/garments/${g.id}">
+      <div class="garment-box">${garmentSvg(g, 84)}</div>
+      <div class="item-body"><b>${esc(g.name)}</b><span class="muted">${esc(g.type)} · ${esc(g.material)}</span></div>
+    </a>`).join("")}</div>`;
+}
+
+function orderSwitch(section, order) {
+  const option = (value, label) =>
+    `<a class="${order === value ? "active" : ""}" href="#/${section}?order=${value}">${label}</a>`;
+  return `<div class="switch">${option("new", "Спершу нові")}${option("name", "За абеткою")}</div>`;
 }
 
 function collaborationsTable(items) {
   return table([{ label: "Партнер-дизайнер" }, { label: "Спільна колекція" }, { label: "Рік", num: true }],
-    items.map((c) => `<tr><td><a href="#/designers/${c.partner_id}">${esc(c.partner_name)}</a></td>
+    items.map((c) => `<tr><td class="with-art">${avatarSvg({ id: c.partner_id, name: c.partner_name }, 28)}<a href="#/designers/${c.partner_id}">${esc(c.partner_name)}</a></td>
       <td><a href="#/collections/${c.collection_id}">${esc(c.collection_title)}</a></td>
       <td class="num">${c.year}</td></tr>`),
     "Колаборацій не знайдено: дизайнер працював над колекціями сам.");
@@ -108,7 +162,7 @@ function similarBrandsTable(items) {
       const reasons = [];
       if (s.same_style) reasons.push("та сама стилістика");
       if (s.shared_designers) reasons.push(`спільних дизайнерів: ${s.shared_designers}`);
-      return `<tr><td>${brandLink(s.brand)}</td><td>${esc(s.brand.style_category)}</td>
+      return `<tr><td class="with-art">${brandSvg(s.brand, 28)}${brandLink(s.brand)}</td><td>${esc(s.brand.style_category)}</td>
         <td class="muted">${esc(reasons.join(", "))}</td></tr>`;
     }), "Схожих брендів не знайдено.");
 }
@@ -326,7 +380,7 @@ async function collectionsPage(params) {
   try {
     const { data, ms } = await api(`/api/collections?${query}`);
     const list = document.getElementById("list");
-    list.innerHTML = collectionsTable(data);
+    list.innerHTML = collectionCards(data);
     list.appendChild(pager(state.page, size, data.length, (page) => {
       params.set("page", page);
       location.hash = `#/collections?${params}`;
@@ -342,8 +396,9 @@ async function collectionPage(id) {
     const c = data.collection;
     view.innerHTML = `
       <p><a href="#/collections">← Усі колекції</a></p>
-      <h1>${esc(c.title)}</h1>
-      <p class="subtitle">${season(c)} ${c.year} · ${brandLink(data.brand)}</p>
+      <div class="hero">${coverSvg(c, "cover-hero")}
+        <div class="hero-text"><h1>${esc(c.title)}</h1>
+          <p class="subtitle">${season(c)} ${c.year} · ${brandLink(data.brand)}</p></div></div>
       <div class="card detail"><dl>
         <dt>Бренд</dt><dd>${brandLink(data.brand)} <span class="muted">(${esc(data.brand.style_category)})</span></dd>
         <dt>Дизайнери</dt><dd>${data.designers.map(designerLink).join(", ") || "—"}</dd>
@@ -354,8 +409,7 @@ async function collectionPage(id) {
           <span class="muted">${esc(c.video_url)}</span></dd>
       </dl></div>
       <h2>Моделі одягу (${data.garments.length})</h2>
-      ${table([{ label: "Назва" }, { label: "Тип" }, { label: "Матеріал" }],
-        data.garments.map((g) => `<tr><td>${garmentLink(g)}</td><td>${esc(g.type)}</td><td>${esc(g.material)}</td></tr>`))}`;
+      ${garmentCards(data.garments)}`;
     showFlow("collection", ms);
   } catch (error) { fail(error); }
 }
@@ -367,17 +421,17 @@ async function garmentPage(id) {
     const g = data.garment, c = data.collection, rec = data.recommendations;
     view.innerHTML = `
       <p><a href="#/collections/${c.id}">← Колекція «${esc(c.title)}»</a></p>
-      <h1>${esc(g.name)}</h1>
-      <p class="subtitle">${esc(g.type)} · ${esc(g.material)}</p>
+      <div class="hero">
+        <div class="garment-box big">${garmentSvg(g, 110)}</div>
+        <div class="hero-text"><h1>${esc(g.name)}</h1>
+          <p class="subtitle">${esc(g.type)} · ${esc(g.material)}</p></div></div>
       <div class="card detail"><dl>
         <dt>Колекція</dt><dd>${collectionLink(c)} · ${season(c)} ${c.year}</dd>
         <dt>Бренд</dt><dd>${brandLink(data.brand)} <span class="muted">(${esc(data.brand.style_category)})</span></dd>
         <dt>Відео показу</dt><dd><a href="${esc(c.video_url)}" target="_blank" rel="noopener">▶ дивитися показ</a></dd>
       </dl></div>
       <h2>Рекомендації: речі з тієї ж колекції (${rec.same_collection_garments.length})</h2>
-      ${table([{ label: "Назва" }, { label: "Тип" }, { label: "Матеріал" }],
-        rec.same_collection_garments.map((x) => `<tr><td>${garmentLink(x)}</td><td>${esc(x.type)}</td><td>${esc(x.material)}</td></tr>`),
-        "Інших речей у колекції немає.")}
+      ${garmentCards(rec.same_collection_garments, "Інших речей у колекції немає.")}
       <h2>Рекомендації: схожі бренди</h2>${similarBrandsTable(rec.similar_brands)}`;
     showFlow("garment", ms);
   } catch (error) { fail(error); }
@@ -386,14 +440,14 @@ async function garmentPage(id) {
 // ---------- Дизайнери ----------
 async function designersPage(params) {
   const page = Number(params.get("page") || 0);
-  const size = 20;
+  const order = params.get("order") || "new";
+  const size = 24;
   loading();
   try {
-    const { data, ms } = await api(`/api/designers?page=${page}&size=${size}`);
-    view.innerHTML = `<h1>Дизайнери</h1><p class="subtitle">Модельєри, відсортовані за ім'ям.</p>
-      ${table([{ label: "Ім'я" }, { label: "Стиль" }, { label: "Біографія" }],
-        data.map((d) => `<tr><td>${designerLink(d)}</td><td>${esc(d.style)}</td><td class="clip">${esc(d.biography)}</td></tr>`))}`;
-    view.appendChild(pager(page, size, data.length, (p) => { location.hash = `#/designers?page=${p}`; }));
+    const { data, ms } = await api(`/api/designers?page=${page}&size=${size}&order=${order}`);
+    view.innerHTML = `<div class="page-head"><h1>Дизайнери</h1>${orderSwitch("designers", order)}</div>
+      ${designerCards(data)}`;
+    view.appendChild(pager(page, size, data.length, (p) => { location.hash = `#/designers?order=${order}&page=${p}`; }));
     showFlow("designers", ms);
   } catch (error) { fail(error); }
 }
@@ -405,11 +459,12 @@ async function designerPage(id) {
     const d = data.designer;
     view.innerHTML = `
       <p><a href="#/designers">← Усі дизайнери</a></p>
-      <h1>${esc(d.name)}</h1><p class="subtitle">Стиль: ${esc(d.style)}</p>
+      <div class="hero">${avatarSvg(d, 120)}
+        <div class="hero-text"><h1>${esc(d.name)}</h1><p class="subtitle"><span class="tag">${esc(d.style)}</span></p></div></div>
       <div class="card text">${esc(d.biography)}</div>
-      <h2>Колекції (${data.collections.length})</h2>${collectionsTable(data.collections)}
+      <h2>Колекції (${data.collections.length})</h2>${collectionCards(data.collections)}
       <h2>Колаборації (${data.collaborations.length})</h2>
-      <p class="muted">Дизайнери, з якими разом розроблено колекції: (дизайнер)-[:РОЗРОБИВ]→(колекція)←[:РОЗРОБИВ]-(партнер) у Neo4j.</p>
+      <p class="muted">Дизайнери, з якими разом створено колекції (граф Neo4j).</p>
       ${collaborationsTable(data.collaborations)}`;
     showFlow("designer", ms);
   } catch (error) { fail(error); }
@@ -418,14 +473,14 @@ async function designerPage(id) {
 // ---------- Бренди ----------
 async function brandsPage(params) {
   const page = Number(params.get("page") || 0);
-  const size = 20;
+  const order = params.get("order") || "new";
+  const size = 24;
   loading();
   try {
-    const { data, ms } = await api(`/api/brands?page=${page}&size=${size}`);
-    view.innerHTML = `<h1>Бренди</h1><p class="subtitle">Відсортовано за назвою.</p>
-      ${table([{ label: "Назва" }, { label: "Стиль" }],
-        data.map((b) => `<tr><td>${brandLink(b)}</td><td>${esc(b.style_category)}</td></tr>`))}`;
-    view.appendChild(pager(page, size, data.length, (p) => { location.hash = `#/brands?page=${p}`; }));
+    const { data, ms } = await api(`/api/brands?page=${page}&size=${size}&order=${order}`);
+    view.innerHTML = `<div class="page-head"><h1>Бренди</h1>${orderSwitch("brands", order)}</div>
+      ${brandCards(data)}`;
+    view.appendChild(pager(page, size, data.length, (p) => { location.hash = `#/brands?order=${order}&page=${p}`; }));
     showFlow("brands", ms);
   } catch (error) { fail(error); }
 }
@@ -435,18 +490,20 @@ async function brandPage(id) {
   try {
     const [{ data, ms }, recommendations] = await Promise.all([
       api(`/api/brands/${id}`), api(`/api/brands/${id}/recommendations`)]);
+    const head = data.head_designer;
     view.innerHTML = `
       <p><a href="#/brands">← Усі бренди</a></p>
-      <h1>${esc(data.brand.name)}</h1><p class="subtitle">Стиль: ${esc(data.brand.style_category)}</p>
-      <div class="card detail"><dl>
-        <dt>Головний дизайнер</dt><dd>${designerLink(data.head_designer)} <span class="muted">(${esc(data.head_designer.style)})</span></dd>
-        <dt>Біографія</dt><dd class="text">${esc(data.head_designer.biography)}</dd>
-      </dl></div>
-      <h2>Попередні колаборації головного дизайнера (${data.collaborations.length})</h2>
+      <div class="hero">${brandSvg(data.brand, 120)}
+        <div class="hero-text"><h1>${esc(data.brand.name)}</h1>
+          <p class="subtitle"><span class="tag">${esc(data.brand.style_category)}</span></p></div></div>
+      <div class="card person">${avatarSvg(head, 64)}
+        <div><span class="muted">Головний дизайнер</span><br>${designerLink(head)}
+          <p class="text">${esc(head.biography)}</p></div></div>
+      <h2>Колекції бренду (${data.collections.length})</h2>${collectionCards(data.collections)}
+      <h2>Колаборації головного дизайнера (${data.collaborations.length})</h2>
       ${collaborationsTable(data.collaborations)}
-      <h2>Колекції бренду (${data.collections.length})</h2>${collectionsTable(data.collections)}
-      <h2>Рекомендації: схожі бренди</h2>
-      <p class="muted">Спершу бренди тієї ж стилістики, далі — за кількістю спільних дизайнерів (обхід графа Neo4j).</p>
+      <h2>Схожі бренди</h2>
+      <p class="muted">Спершу та сама стилістика, далі — більше спільних дизайнерів (граф Neo4j).</p>
       ${similarBrandsTable(recommendations.data.similar_brands)}`;
     showFlow("brand", Math.max(ms, recommendations.ms));
   } catch (error) { fail(error); }
@@ -487,10 +544,13 @@ async function searchPage(params) {
         ${data.cached ? "з кешу Redis" : "з Elasticsearch"} за ${data.took_ms} мс ·
         ключ кешу <code>${esc(data.cache_key.split(":").pop())}</code></p>
       <ul class="results">${data.hits.map((h) => `<li>
+        ${h.entity_type === "collection" ? coverSvg({ id: h.entity_id }, "cover-thumb")
+          : avatarSvg({ id: h.entity_id, name: h.title }, 44)}
+        <div>
         <span class="score">релевантність ${h.score.toFixed(2)}</span>
         <span class="tag ${h.entity_type}">${h.entity_type === "collection" ? "колекція" : "дизайнер"}</span>
         <a href="#/${h.entity_type}s/${h.entity_id}">${esc(h.title)}</a>
-        <p>${h.highlight}</p></li>`).join("")}</ul>`;
+        <p>${h.highlight}</p></div></li>`).join("")}</ul>`;
     showFlow("search", ms);
   } catch (error) { fail(error); }
 }
@@ -969,7 +1029,7 @@ async function logsPage(params) {
 async function route() {
   clearInterval(pageTimer);
   pageTimer = null;
-  const [path, queryString] = (location.hash.slice(1) || "/monitor").split("?");
+  const [path, queryString] = (location.hash.slice(1) || "/collections").split("?");
   const params = new URLSearchParams(queryString || "");
   const [, section, id] = path.split("/");
   const navSection = section === "garments" ? "collections" : section;

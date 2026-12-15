@@ -82,7 +82,7 @@ class LogLevelBody(BaseModel):
 
 
 def create_app(c: Controllers) -> FastAPI:
-    app = FastAPI(title="Fashion DBIS", description="Модні бренди та дизайнери: колекції, моделі одягу")
+    app = FastAPI(title="МОДА11", description="Модні бренди та дизайнери: колекції, моделі одягу")
     served_by = os.getenv("HOSTNAME") or socket.gethostname()
 
     @app.middleware("http")
@@ -155,8 +155,9 @@ def create_app(c: Controllers) -> FastAPI:
 
     # Дизайнери
     @app.get("/api/designers", response_model=None)
-    def list_designers(page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100)):
-        return c.designers.list(page, size)
+    def list_designers(page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100),
+                       order: str = Query("new", pattern="^(new|name)$")):
+        return c.designers.list(page, size, order)
 
     @app.get("/api/designers/{designer_id}", response_model=None)
     def get_designer(designer_id: UUID, response: Response):
@@ -181,8 +182,9 @@ def create_app(c: Controllers) -> FastAPI:
 
     # Бренди
     @app.get("/api/brands", response_model=None)
-    def list_brands(page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100)):
-        return c.brands.list(page, size)
+    def list_brands(page: int = Query(0, ge=0), size: int = Query(20, ge=1, le=100),
+                    order: str = Query("new", pattern="^(new|name)$")):
+        return c.brands.list(page, size, order)
 
     @app.get("/api/brands/{brand_id}", response_model=None)
     def get_brand(brand_id: UUID, response: Response):
