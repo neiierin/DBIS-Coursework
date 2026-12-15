@@ -342,8 +342,6 @@ class ClusterStatusDto:
 
 
 #Журнал подій (логи всіх процесів у реальному часі)
-LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-
 
 @dataclass
 class LogEntryDto:

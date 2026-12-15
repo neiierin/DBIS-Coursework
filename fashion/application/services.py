@@ -95,7 +95,6 @@ class ReadModelProjector:
         self._collections = collections
         self._background: queue.Queue | None = None
         self._background_lock = threading.Lock()
-        self.deferred = 0      # пакетів, переданих відновленню з outbox через переповнену чергу
         self._stopped = threading.Event()
         self._open_until: dict[str, float] = {}   # сховище -> до якого моменту запобіжник відкрито
 
@@ -228,7 +227,6 @@ class ReadModelProjector:
         try:
             self._background.put_nowait((designers, brands, collections, entry_id))
         except queue.Full:
-            self.deferred += 1
             if entry_id is None:
                 log.warning("Черга проєкцій переповнена, а outbox немає: пакет не потрапить у пошук")
 
@@ -308,9 +306,6 @@ class BrandInformationService:
 
     def get_all(self, page: int, size: int, order: str | None = None) -> list[BrandDto]:
         return [BrandMapper.to_dto(b) for b in self._brands.get_all(page, size, order)]
-
-    def find_by_style(self, style_category: str) -> list[BrandDto]:
-        return [BrandMapper.to_dto(b) for b in self._brands.find_by_style_category(style_category)]
 
     def update(self, brand_id: UUID, dto: BrandCreateDto, expected_version: int | None = None) -> BrandDto:
         def work():
@@ -440,9 +435,6 @@ class CollectionInformationService:
 
     def get_by_brand(self, brand_id: UUID) -> list[CollectionDto]:
         return [CollectionMapper.to_dto(c) for c in self._collections.find_by_brand_id(brand_id)]
-
-    def get_by_designer(self, designer_id: UUID) -> list[CollectionDto]:
-        return [CollectionMapper.to_dto(c) for c in self._collections.find_by_designer_id(designer_id)]
 
     def sample_ids(self, count: int) -> list[UUID]:
         return self._collections.sample_ids(count)

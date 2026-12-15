@@ -138,7 +138,6 @@ class MongoUnitOfWork(UnitOfWork):
         self._client = client
         self._enabled = enabled and supports_transactions(client)
         self._log = logging.getLogger("fashion.db.mongo")
-        self.retries = 0
 
     @property
     def transactional(self) -> bool:
@@ -163,7 +162,6 @@ class MongoUnitOfWork(UnitOfWork):
             finally:
                 _SESSION.reset(token)
         if attempts > 1:
-            self.retries += attempts - 1
             self._log.warning("Транзакцію повторено %d раз(и) через тимчасовий конфлікт", attempts - 1)
         return result
 
@@ -920,12 +918,6 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
         failed = [e for e in errors if e.get("index", {}).get("status") != 409]   # 409: є новіша версія
         if failed:
             raise RuntimeError(f"Elasticsearch bulk: {len(failed)} помилок, перша: {failed[0]}")
-
-    def index_collection(self, collection: Collection) -> None:
-        self._bulk([], [collection])
-
-    def index_designer(self, designer: Designer) -> None:
-        self._bulk([designer], [])
 
     def index_many(self, designers: list[Designer], collections: list[Collection],
                    wait_for_search: bool = False) -> None:

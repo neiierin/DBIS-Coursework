@@ -168,10 +168,6 @@ class SearchIndexRepository(ABC):
     @abstractmethod
     def search(self, request: SearchRequestDto) -> SearchResultDto: ...
     @abstractmethod
-    def index_collection(self, collection: Collection) -> None: ...
-    @abstractmethod
-    def index_designer(self, designer: Designer) -> None: ...
-    @abstractmethod
     def index_many(self, designers: list[Designer], collections: list[Collection],
                    wait_for_search: bool = False) -> None:
         """Пакетна індексація (bulk API). Версія документа — версія сутності: старіша не
