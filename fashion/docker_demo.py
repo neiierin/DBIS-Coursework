@@ -9,10 +9,10 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
-from fashion.adapters.outbound import MongoDesignerRepository
+from fashion.adapters.migrations import MigrationContext, MigrationRunner
+from fashion.adapters.outbound import MongoDesignerRepository, connect_orm
 from fashion.domain.models import Designer
 from fashion.logging_setup import setup_logging
 
@@ -25,12 +25,13 @@ def main() -> int:
     db_name = os.getenv("MONGO_DB", "fashion")
     log.info("Старт. MongoDB: %s, база: %s, лог-файл: %s", uri, db_name, log_file)
 
-    client = MongoClient(uri, uuidRepresentation="standard", serverSelectionTimeoutMS=30_000)
+    client = connect_orm(uri, db_name, serverSelectionTimeoutMS=30_000)   # ORM (MongoEngine)
     try:
         version = client.server_info()["version"]
         log.info("Підключено до MongoDB %s", version)
 
-        repository = MongoDesignerRepository(client[db_name])
+        MigrationRunner(MigrationContext(client, db_name)).migrate()   # схема: $jsonSchema, індекси
+        repository = MongoDesignerRepository()
         designer = Designer(id=uuid4(), name=f"Demo Designer {uuid4().hex[:6]}",
                             biography="Тестовий запис, створений з контейнера застосунку.",
                             style="minimalism")

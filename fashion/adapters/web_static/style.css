@@ -163,3 +163,29 @@ details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-
 .flow li:not(:last-child)::after { content: "→"; margin-left: 6px; color: var(--rose); }
 .flow code { font-family: Consolas, monospace; font-size: 12.5px; }
 .flow-time { margin-left: auto; color: var(--cream); opacity: .8; white-space: nowrap; }
+
+/* ---------- Кластер (реплікація) ---------- */
+.stat.warn b { color: var(--brown); }
+.stat.warn { border-color: var(--rose); background: var(--rose-soft); }
+.status.ok { color: var(--green); }
+.status.degraded { color: var(--brown); }
+.status.down, .status.unknown { color: var(--bad); }
+.status.ok::before { content: "●"; }
+.status.degraded::before { content: "◐"; }
+.status.down::before, .status.unknown::before { content: "○"; }
+.nodes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+@media (max-width: 900px) { .nodes { grid-template-columns: repeat(2, 1fr); } }
+.node { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; }
+.node h3 { margin: 0 0 10px; font-size: 16px; color: var(--heading); display: flex; justify-content: space-between; align-items: baseline; }
+.node h3 small { color: var(--muted); font-weight: 400; font-size: 12px; }
+.node.off { background: var(--surface-2); border-style: dashed; opacity: .75; }
+.member { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center;
+  padding: 6px 8px; margin-bottom: 6px; border-radius: 6px; border-left: 4px solid var(--mauve); background: var(--surface-2); font-size: 13px; }
+.member span { font-family: ui-monospace, Consolas, monospace; }
+.member b { font-size: 11px; letter-spacing: .03em; color: var(--muted); }
+.member small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; }
+.member.primary { border-left-color: var(--green); background: var(--accent-soft); }
+.member.primary b { color: var(--green); }
+.member.secondary { border-left-color: var(--mauve); }
+.member.down { border-left-color: var(--bad); background: #f6e1dc; text-decoration: line-through; text-decoration-color: rgba(156,61,58,.5); }
+.member.down b { color: var(--bad); text-decoration: none; }

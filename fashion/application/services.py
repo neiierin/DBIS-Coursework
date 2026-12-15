@@ -1,28 +1,33 @@
 import logging
+import os
+import queue
 import re
+import socket
 import statistics
 import threading
 import time
 from collections import defaultdict, deque
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fashion.application.dto import (
-    BrandCreateDto, BrandDto, CollaborationDto, CollectionCreateDto, CollectionDto,
-    CollectionFilterDto, DesignerCreateDto, DesignerDto, GarmentCreateDto, GarmentDto,
-    GenerationBatchDto, MapReduceResultDto, MaterialStatDto, MonitorStatsDto, RateSampleDto,
-    SearchHitDto, SearchLogEntryDto, SearchRequestDto, SearchResultDto, ShardDistributionDto,
-    ShardMapResultDto, ShardSummaryDto, SimilarBrandDto, WorkerRatesDto,
+    BrandCreateDto, BrandDto, ClusterComponentDto, ClusterStatusDto, CollaborationDto,
+    CollectionCreateDto, CollectionDto, CollectionFilterDto, DesignerCreateDto, DesignerDto,
+    GarmentCreateDto, GarmentDto, GenerationBatchDto, MapReduceResultDto, MaterialStatDto,
+    MonitorStatsDto, OutboxEntryDto, RateSampleDto, SearchHitDto, SearchLogEntryDto,
+    SearchRequestDto, SearchResultDto, ShardDistributionDto, ShardMapResultDto, ShardSummaryDto,
+    SimilarBrandDto, WorkerRatesDto,
 )
 from fashion.application.errors import (
-    DependencyUnavailableError, IntegrityViolationError, NotFoundError,
+    DependencyUnavailableError, DuplicateIdError, IntegrityViolationError, NotFoundError,
 )
 from fashion.application.mappers import (
     BrandMapper, CollectionMapper, DesignerMapper, GarmentMapper,
 )
 from fashion.application.ports_out import (
-    BrandRepository, CacheRepository, CollectionRepository, DesignerRepository,
-    GarmentRepository, RecommendationGraphRepository, RelationGraphRepository,
-    SearchIndexRepository, SearchLogRepository, ShardQueryRepository, StorageStatsRepository,
+    BrandRepository, CacheRepository, ClusterStatusRepository, CollectionRepository,
+    DesignerRepository, GarmentRepository, ProjectionOutboxRepository,
+    RecommendationGraphRepository, RelationGraphRepository, SearchIndexRepository,
+    SearchLogRepository, ShardQueryRepository, StorageStatsRepository, UnitOfWork,
     WorkerControlRepository,
 )
 from fashion.domain.models import Brand, Collection, Designer
@@ -38,10 +43,25 @@ def _require(entity, name: str, entity_id: UUID):
     return entity
 
 
-def _require_all(found: list, ids: list[UUID], name: str) -> None:
-    missing = set(ids) - {e.id for e in found}
-    if missing:
-        raise NotFoundError(name, next(iter(missing)))
+def _require_touched(repository, ids: list[UUID], name: str) -> None:
+    """Фіксує посилання в транзакції і перевіряє, що всі цілі існують (аналог FOREIGN KEY)."""
+    unique = list(dict.fromkeys(ids))
+    if unique and repository.touch(unique) != len(unique):
+        found = {e.id for e in repository.get_by_ids(unique)}
+        raise NotFoundError(name, next(i for i in unique if i not in found))
+
+
+class _DirectUnitOfWork(UnitOfWork):
+    """Без транзакцій: для тестів з підмінними репозиторіями та окремого mongod."""
+    def run(self, work):
+        return work()
+
+    @property
+    def transactional(self) -> bool:
+        return False
+
+
+_NO_TRANSACTION = _DirectUnitOfWork()
 
 
 # ---------- Проєкції (CQRS) ----------
@@ -49,41 +69,170 @@ class ReadModelProjector:
     """Команди пишуть у MongoDB (джерело істини), а проєктор оновлює моделі читання:
     індекс Elasticsearch (пошук) і граф Neo4j (зв'язки, рекомендації), та скидає кеш пошуку.
 
-    strict=True (генератор): помилка проєкції піднімається, і генератор повторює весь пакет —
-    записи ідемпотентні. strict=False (ручні зміни через API): помилка пишеться в лог ERROR,
-    відповідь користувачу успішна; моделі читання вирівнює команда `reindex`.
+    Transactional outbox: record() викликається всередині транзакції запису й додає в MongoDB
+    запис «ці id змінено». Після фіксації транзакції project() оновлює моделі читання і видаляє
+    запис. Якщо Elasticsearch/Neo4j недоступні або процес упав між фіксацією і проєкцією, запис
+    лишається, і replay() (фонова задача) повторить проєкцію, щойно сховище повернеться.
+    Повтор бере поточний стан документів з MongoDB, тож порядок записів у черзі не важливий,
+    а версії документів не дають старішому стану перезаписати новіший.
+
+    strict=True (reindex): помилка проєкції піднімається одразу.
     """
     def __init__(self, search_index: SearchIndexRepository | None = None,
                  graph: RelationGraphRepository | None = None,
-                 cache: CacheRepository | None = None):
+                 cache: CacheRepository | None = None,
+                 outbox: ProjectionOutboxRepository | None = None,
+                 designers: DesignerRepository | None = None,
+                 brands: BrandRepository | None = None,
+                 collections: CollectionRepository | None = None):
         self._search_index = search_index
         self._graph = graph
         self._cache = cache
+        self._outbox = outbox
+        self._designers = designers
+        self._brands = brands
+        self._collections = collections
+        self._background: queue.Queue | None = None
+        self._background_lock = threading.Lock()
+        self.deferred = 0      # пакетів, переданих відновленню з outbox через переповнену чергу
+
+    BACKGROUND_QUEUE = 20          # пакетів у черзі фонової проєкції (≈2 с запису генератора)
+    RECOVERY_MIN_AGE_S = 15.0      # outbox-записи молодші за це ще може обробляти фонова проєкція
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._search_index or self._graph)
+
+    def record(self, designers: list[Designer] = (), brands: list[Brand] = (),
+               collections: list[Collection] = (),
+               removed: list[tuple[str, UUID]] = ()) -> UUID | None:
+        """Викликати всередині транзакції запису: запис outbox фіксується разом з даними."""
+        if self._outbox is None or not self.enabled:
+            return None
+        return self._outbox.add(OutboxEntryDto(
+            id=uuid4(), designer_ids=[d.id for d in designers], brand_ids=[b.id for b in brands],
+            collection_ids=[c.id for c in collections], removed=list(removed)), self.RECOVERY_MIN_AGE_S)
 
     def project(self, designers: list[Designer] = (), brands: list[Brand] = (),
-                collections: list[Collection] = (), strict: bool = False,
-                invalidate_cache: bool = True) -> None:
+                collections: list[Collection] = (), entry_id: UUID | None = None,
+                strict: bool = False, invalidate_cache: bool = True,
+                wait_for_search: bool = False) -> bool:
+        ok = True
         try:
             if self._search_index and (designers or collections):
-                self._search_index.index_many(list(designers), list(collections))
+                self._search_index.index_many(list(designers), list(collections), wait_for_search)
             if self._graph:
                 self._graph.save_graph(list(designers), list(brands), list(collections))
         except Exception as error:  # noqa: BLE001 — будь-який збій моделі читання
             if strict:
                 raise
-            log.error("Проєкцію в Elasticsearch/Neo4j не оновлено: %s", error)
+            ok = False
+            if entry_id:
+                log.warning("Проєкцію відкладено (черга outbox %s): %s", entry_id, error)
+            else:
+                log.error("Проєкцію в Elasticsearch/Neo4j не оновлено: %s", error)
+        if ok and entry_id:
+            self._ack(entry_id)
         if invalidate_cache:
             self.invalidate_search_cache()
+        return ok
 
-    def remove(self, entity_type: str, entity_id: UUID) -> None:
+    def remove(self, entity_type: str, entity_id: UUID, entry_id: UUID | None = None) -> bool:
+        ok = True
         try:
-            if self._search_index and entity_type in ("designer", "collection"):
-                self._search_index.delete_from_index(entity_type, entity_id)
-            if self._graph:
-                self._graph.delete_node(entity_type, entity_id)
+            self._remove(entity_type, entity_id)
         except Exception as error:  # noqa: BLE001
-            log.error("Видалення %s %s з моделей читання не вдалося: %s", entity_type, entity_id, error)
+            ok = False
+            log.warning("Видалення %s %s з моделей читання відкладено: %s", entity_type, entity_id, error)
+        if ok and entry_id:
+            self._ack(entry_id)
         self.invalidate_search_cache()
+        return ok
+
+    def _remove(self, entity_type: str, entity_id: UUID) -> None:
+        if self._search_index and entity_type in ("designer", "collection"):
+            self._search_index.delete_from_index(entity_type, entity_id)
+        if self._graph:
+            self._graph.delete_node(entity_type, entity_id)
+
+    def _ack(self, entry_id: UUID) -> None:
+        try:
+            self._outbox.ack(entry_id)
+        except Exception as error:  # noqa: BLE001 — запис лишиться і буде повторений (ідемпотентно)
+            log.warning("Запис outbox %s не видалено: %s", entry_id, error)
+
+    def replay(self, limit: int = 100) -> int:
+        """Повторює відкладені проєкції. Повертає кількість успішно оброблених записів;
+        на першій помилці зупиняється (сховище ще недоступне) — записи лишаються в черзі."""
+        if self._outbox is None:
+            return 0
+        done = 0
+        for entry in self._outbox.claim(limit, lease_s=30):
+            try:
+                designers = self._designers.get_by_ids(entry.designer_ids) if entry.designer_ids else []
+                brands = self._brands.get_by_ids(entry.brand_ids) if entry.brand_ids else []
+                collections = (self._collections.get_by_ids(entry.collection_ids)
+                               if entry.collection_ids else [])
+                self.project(designers, brands, collections, strict=True, invalidate_cache=False)
+                for entity_type, entity_id in entry.removed:
+                    self._remove(entity_type, entity_id)
+            except Exception as error:  # noqa: BLE001
+                log.warning("Відкладена проєкція %s (спроба %d) не вдалася: %s", entry.id,
+                            entry.attempts, error)
+                break
+            self._outbox.ack(entry.id)
+            done += 1
+        if done:
+            self.invalidate_search_cache()
+            log.info("Відкладені проєкції застосовано: %d", done)
+        return done
+
+    def project_in_background(self, designers: list[Designer], brands: list[Brand],
+                              collections: list[Collection], entry_id: UUID | None) -> None:
+        """Проєкція в окремому потоці: запис у MongoDB не чекає на Elasticsearch і Neo4j.
+        Черга обмежена (BACKGROUND_QUEUE пакетів), і запис у неї не блокується: якщо моделі
+        читання не встигають або недоступні, пакет у чергу не ставиться — його проєкцію
+        пізніше виконає відновлення з outbox (запис уже лежить у MongoDB). Так відмова
+        Elasticsearch/Neo4j не зупиняє запис, а лише збільшує затримку пошуку (розділ 12.6)."""
+        if self._background is None:
+            with self._background_lock:
+                if self._background is None:
+                    self._background = queue.Queue(maxsize=self.BACKGROUND_QUEUE)
+                    threading.Thread(target=self._background_loop, name="projector", daemon=True).start()
+        try:
+            self._background.put_nowait((designers, brands, collections, entry_id))
+        except queue.Full:
+            self.deferred += 1
+            if entry_id is None:
+                log.warning("Черга проєкцій переповнена, а outbox немає: пакет не потрапить у пошук")
+
+    def _background_loop(self) -> None:
+        while True:
+            designers, brands, collections, entry_id = self._background.get()
+            started = time.perf_counter()
+            self.project(designers, brands, collections, entry_id=entry_id, invalidate_cache=False)
+            log.debug("Фонова проєкція %d сутностей: %.1f мс",
+                      len(designers) + len(brands) + len(collections), (time.perf_counter() - started) * 1000)
+
+    def pending(self) -> int:
+        try:
+            return self._outbox.size() if self._outbox else 0
+        except Exception:  # noqa: BLE001
+            return -1
+
+    def start_recovery(self, interval_seconds: float = 2.0) -> threading.Thread:
+        """Фонова задача: доки є відкладені проєкції, повторює їх кожні interval_seconds."""
+        def loop():
+            while True:
+                try:
+                    while self.replay() == 100:
+                        pass
+                except Exception as error:  # noqa: BLE001 — MongoDB недоступна: наступна спроба
+                    log.warning("Черга проєкцій недоступна: %s", error)
+                time.sleep(interval_seconds)
+        thread = threading.Thread(target=loop, name="outbox-recovery", daemon=True)
+        thread.start()
+        return thread
 
     def invalidate_search_cache(self) -> None:
         if self._cache:
@@ -94,22 +243,30 @@ _NO_PROJECTION = ReadModelProjector()
 
 
 #CRUD
-# MongoDB не має зовнішніх ключів, тому посилання між сутностями перевіряють сервіси.
+# MongoDB не має зовнішніх ключів, тому посилання між сутностями перевіряють сервіси, а від
+# гонок «створення посилання / видалення цілі» захищають транзакції (див. CrudRepository.touch).
 class BrandInformationService:
     """CRUD брендів."""
     def __init__(self, brand_repository: BrandRepository,
                  designer_repository: DesignerRepository,
                  collection_repository: CollectionRepository,
-                 projector: ReadModelProjector | None = None):
+                 projector: ReadModelProjector | None = None,
+                 unit_of_work: UnitOfWork | None = None):
         self._brands = brand_repository
         self._designers = designer_repository
         self._collections = collection_repository
         self._projector = projector or _NO_PROJECTION
+        self._uow = unit_of_work or _NO_TRANSACTION
 
     def create(self, dto: BrandCreateDto) -> BrandDto:
-        _require(self._designers.get_by_id(dto.head_designer_id), "Designer", dto.head_designer_id)
-        brand = self._brands.create(BrandMapper.to_entity(dto))
-        self._projector.project(brands=[brand])
+        brand = BrandMapper.to_entity(dto)
+
+        def work():
+            _require_touched(self._designers, [dto.head_designer_id], "Designer")
+            self._brands.create(brand)
+            return self._projector.record(brands=[brand])
+        entry = self._uow.run(work)
+        self._projector.project(brands=[brand], entry_id=entry)
         return BrandMapper.to_dto(brand)
 
     def get_by_id(self, brand_id: UUID) -> BrandDto:
@@ -124,18 +281,26 @@ class BrandInformationService:
     def find_by_style(self, style_category: str) -> list[BrandDto]:
         return [BrandMapper.to_dto(b) for b in self._brands.find_by_style_category(style_category)]
 
-    def update(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto:
-        _require(self._brands.get_by_id(brand_id), "Brand", brand_id)
-        _require(self._designers.get_by_id(dto.head_designer_id), "Designer", dto.head_designer_id)
-        brand = self._brands.update(brand_id, BrandMapper.to_entity(dto, brand_id))
-        self._projector.project(brands=[brand])
+    def update(self, brand_id: UUID, dto: BrandCreateDto, expected_version: int | None = None) -> BrandDto:
+        def work():
+            _require_touched(self._designers, [dto.head_designer_id], "Designer")
+            updated = self._brands.update(brand_id, BrandMapper.to_entity(dto, brand_id), expected_version)
+            return updated, self._projector.record(brands=[updated])
+        brand, entry = self._uow.run(work)
+        self._projector.project(brands=[brand], entry_id=entry)
         return BrandMapper.to_dto(brand)
 
-    def delete(self, brand_id: UUID) -> None:
-        if self._collections.find_by_brand_id(brand_id):
-            raise IntegrityViolationError(f"Brand {brand_id} має колекції — спершу видаліть їх")
-        self._brands.delete(brand_id)
-        self._projector.remove("brand", brand_id)
+    def delete(self, brand_id: UUID, expected_version: int | None = None) -> None:
+        def work():
+            # Спершу видалення (знімок транзакції), потім перевірка: паралельне створення колекції
+            # цього бренду теж пише в документ бренду (touch) — одна з транзакцій отримає WriteConflict
+            if not self._brands.delete(brand_id, expected_version):
+                raise NotFoundError("Brand", brand_id)
+            if self._collections.exists_by_brand_id(brand_id):
+                raise IntegrityViolationError(f"Brand {brand_id} має колекції — спершу видаліть їх")
+            return self._projector.record(removed=[("brand", brand_id)])
+        entry = self._uow.run(work)
+        self._projector.remove("brand", brand_id, entry_id=entry)
 
 
 class DesignerInformationService:
@@ -143,15 +308,22 @@ class DesignerInformationService:
     def __init__(self, designer_repository: DesignerRepository,
                  brand_repository: BrandRepository,
                  collection_repository: CollectionRepository,
-                 projector: ReadModelProjector | None = None):
+                 projector: ReadModelProjector | None = None,
+                 unit_of_work: UnitOfWork | None = None):
         self._designers = designer_repository
         self._brands = brand_repository
         self._collections = collection_repository
         self._projector = projector or _NO_PROJECTION
+        self._uow = unit_of_work or _NO_TRANSACTION
 
     def create(self, dto: DesignerCreateDto) -> DesignerDto:
-        designer = self._designers.create(DesignerMapper.to_entity(dto))
-        self._projector.project(designers=[designer])
+        designer = DesignerMapper.to_entity(dto)
+
+        def work():
+            self._designers.create(designer)
+            return self._projector.record(designers=[designer])
+        entry = self._uow.run(work)
+        self._projector.project(designers=[designer], entry_id=entry, wait_for_search=True)
         return DesignerMapper.to_dto(designer)
 
     def get_by_id(self, designer_id: UUID) -> DesignerDto:
@@ -164,19 +336,27 @@ class DesignerInformationService:
     def get_all(self, page: int, size: int) -> list[DesignerDto]:
         return [DesignerMapper.to_dto(d) for d in self._designers.get_all(page, size)]
 
-    def update(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto:
-        _require(self._designers.get_by_id(designer_id), "Designer", designer_id)
-        designer = self._designers.update(designer_id, DesignerMapper.to_entity(dto, designer_id))
-        self._projector.project(designers=[designer])
+    def update(self, designer_id: UUID, dto: DesignerCreateDto,
+               expected_version: int | None = None) -> DesignerDto:
+        def work():
+            updated = self._designers.update(designer_id, DesignerMapper.to_entity(dto, designer_id),
+                                             expected_version)
+            return updated, self._projector.record(designers=[updated])
+        designer, entry = self._uow.run(work)
+        self._projector.project(designers=[designer], entry_id=entry, wait_for_search=True)
         return DesignerMapper.to_dto(designer)
 
-    def delete(self, designer_id: UUID) -> None:
-        if self._brands.find_by_head_designer_id(designer_id):
-            raise IntegrityViolationError(f"Designer {designer_id} є головним дизайнером бренду")
-        if self._collections.find_by_designer_id(designer_id):
-            raise IntegrityViolationError(f"Designer {designer_id} є автором колекцій")
-        self._designers.delete(designer_id)
-        self._projector.remove("designer", designer_id)
+    def delete(self, designer_id: UUID, expected_version: int | None = None) -> None:
+        def work():
+            if not self._designers.delete(designer_id, expected_version):
+                raise NotFoundError("Designer", designer_id)
+            if self._brands.exists_by_head_designer_id(designer_id):
+                raise IntegrityViolationError(f"Designer {designer_id} є головним дизайнером бренду")
+            if self._collections.exists_by_designer_id(designer_id):
+                raise IntegrityViolationError(f"Designer {designer_id} є автором колекцій")
+            return self._projector.record(removed=[("designer", designer_id)])
+        entry = self._uow.run(work)
+        self._projector.remove("designer", designer_id, entry_id=entry)
 
 
 class CollectionInformationService:
@@ -184,20 +364,29 @@ class CollectionInformationService:
     def __init__(self, collection_repository: CollectionRepository,
                  brand_repository: BrandRepository,
                  designer_repository: DesignerRepository,
-                 projector: ReadModelProjector | None = None):
+                 projector: ReadModelProjector | None = None,
+                 unit_of_work: UnitOfWork | None = None,
+                 garment_repository: GarmentRepository | None = None):
         self._collections = collection_repository
         self._brands = brand_repository
         self._designers = designer_repository
         self._projector = projector or _NO_PROJECTION
+        self._uow = unit_of_work or _NO_TRANSACTION
+        self._garments = garment_repository
 
-    def _check_references(self, dto: CollectionCreateDto) -> None:
-        _require(self._brands.get_by_id(dto.brand_id), "Brand", dto.brand_id)
-        _require_all(self._designers.get_by_ids(dto.designer_ids), dto.designer_ids, "Designer")
+    def _touch_references(self, dto: CollectionCreateDto) -> None:
+        _require_touched(self._brands, [dto.brand_id], "Brand")
+        _require_touched(self._designers, dto.designer_ids, "Designer")
 
     def create(self, dto: CollectionCreateDto) -> CollectionDto:
-        self._check_references(dto)
-        collection = self._collections.create(CollectionMapper.to_entity(dto))
-        self._projector.project(collections=[collection])
+        collection = CollectionMapper.to_entity(dto)
+
+        def work():
+            self._touch_references(dto)
+            self._collections.create(collection)
+            return self._projector.record(collections=[collection])
+        entry = self._uow.run(work)
+        self._projector.project(collections=[collection], entry_id=entry, wait_for_search=True)
         return CollectionMapper.to_dto(collection)
 
     def get_by_id(self, collection_id: UUID) -> CollectionDto:
@@ -222,30 +411,46 @@ class CollectionInformationService:
     def sample_ids(self, count: int) -> list[UUID]:
         return self._collections.sample_ids(count)
 
-    def update(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto:
-        _require(self._collections.get_by_id(collection_id), "Collection", collection_id)
-        self._check_references(dto)
-        entity = CollectionMapper.to_entity(dto, collection_id)
-        collection = self._collections.update(collection_id, entity)
-        self._projector.project(collections=[collection])
+    def update(self, collection_id: UUID, dto: CollectionCreateDto,
+               expected_version: int | None = None) -> CollectionDto:
+        def work():
+            self._touch_references(dto)
+            updated = self._collections.update(collection_id, CollectionMapper.to_entity(dto, collection_id),
+                                               expected_version)
+            return updated, self._projector.record(collections=[updated])
+        collection, entry = self._uow.run(work)
+        self._projector.project(collections=[collection], entry_id=entry, wait_for_search=True)
         return CollectionMapper.to_dto(collection)
 
-    def delete(self, collection_id: UUID) -> None:
-        _require(self._collections.get_by_id(collection_id), "Collection", collection_id)
-        self._collections.delete(collection_id)
-        self._projector.remove("collection", collection_id)
+    def delete(self, collection_id: UUID, expected_version: int | None = None) -> int:
+        """Каскадне видалення колекції та її моделей одягу однією транзакцією (на кількох шардах).
+        Повертає кількість видалених моделей одягу."""
+        def work():
+            if not self._collections.delete(collection_id, expected_version):
+                raise NotFoundError("Collection", collection_id)
+            garments = self._garments.delete_by_collection_id(collection_id) if self._garments else 0
+            return garments, self._projector.record(removed=[("collection", collection_id)])
+        garments, entry = self._uow.run(work)
+        self._projector.remove("collection", collection_id, entry_id=entry)
+        return garments
 
 
 class GarmentInformationService:
     """CRUD моделей одягу."""
     def __init__(self, garment_repository: GarmentRepository,
-                 collection_repository: CollectionRepository):
+                 collection_repository: CollectionRepository,
+                 unit_of_work: UnitOfWork | None = None):
         self._garments = garment_repository
         self._collections = collection_repository
+        self._uow = unit_of_work or _NO_TRANSACTION
 
     def create(self, dto: GarmentCreateDto) -> GarmentDto:
-        _require(self._collections.get_by_id(dto.collection_id), "Collection", dto.collection_id)
-        return GarmentMapper.to_dto(self._garments.create(GarmentMapper.to_entity(dto)))
+        garment = GarmentMapper.to_entity(dto)
+
+        def work():
+            _require_touched(self._collections, [dto.collection_id], "Collection")
+            return self._garments.create(garment)
+        return GarmentMapper.to_dto(self._uow.run(work))
 
     def get_by_id(self, garment_id: UUID) -> GarmentDto:
         return GarmentMapper.to_dto(_require(self._garments.get_by_id(garment_id), "Garment", garment_id))
@@ -253,14 +458,18 @@ class GarmentInformationService:
     def get_by_collection(self, collection_id: UUID) -> list[GarmentDto]:
         return [GarmentMapper.to_dto(g) for g in self._garments.find_by_collection_id(collection_id)]
 
-    def update(self, garment_id: UUID, dto: GarmentCreateDto) -> GarmentDto:
-        _require(self._garments.get_by_id(garment_id), "Garment", garment_id)
-        _require(self._collections.get_by_id(dto.collection_id), "Collection", dto.collection_id)
-        entity = GarmentMapper.to_entity(dto, garment_id)
-        return GarmentMapper.to_dto(self._garments.update(garment_id, entity))
+    def update(self, garment_id: UUID, dto: GarmentCreateDto,
+               expected_version: int | None = None) -> GarmentDto:
+        def work():
+            _require_touched(self._collections, [dto.collection_id], "Collection")
+            return self._garments.update(garment_id, GarmentMapper.to_entity(dto, garment_id),
+                                         expected_version)
+        return GarmentMapper.to_dto(self._uow.run(work))
 
-    def delete(self, garment_id: UUID) -> None:
-        self._garments.delete(garment_id)
+    def delete(self, garment_id: UUID, expected_version: int | None = None) -> None:
+        if not self._garments.delete(garment_id, expected_version):
+            raise NotFoundError("Garment", garment_id)
+
 
 
 # ---------- Зв'язки, рекомендації, пошук ----------
@@ -476,21 +685,34 @@ class ShardMapReduceService:
 
 #Запис згенерованих даних
 class DataGenerationService:
-    """Пакет генератора: insert_many у MongoDB, потім проєкції в Elasticsearch і Neo4j.
+    """Запис пакета генератора, два режими (розділ 15 звіту).
 
-    Запис ідемпотентний (id призначає генератор, дублікати _id ігноруються), тому після збою
-    генератор повторює той самий пакет і нічого не губиться і не дублюється.
+    1. Без транзакцій (за замовчуванням, GENERATOR_TRANSACTIONS=0) — ідемпотентний запис
+       «принаймні один раз»: спершу запис outbox (щоб проєкція не загубилась, якщо процес
+       упаде посеред пакета), далі батьківські сутності раніше за дочірні (дизайнери → бренди →
+       колекції → моделі одягу), тож посилання ніколи не ведуть «у нікуди». id призначає
+       генератор, дублікати _id ігноруються, тож повтор пакета після збою безпечний.
+       Після вставки посилання на сутності з попередніх пакетів фіксуються touch(): якщо ціль
+       саме видалили через API, пакет відкочується компенсуючим видаленням.
+       Можливий тимчасовий «неповний» пакет (колекція вже є, моделей ще немає) — до повтору.
+    2. У транзакції (GENERATOR_TRANSACTIONS=1): пакет атомарний, але при тисячах розподілених
+       транзакцій за секунду координатор двофазної фіксації періодично зупиняє запис
+       на 60–90 с (виміряно, розділ 15), тому цей режим лишено для API й невеликих швидкостей.
     """
     def __init__(self, designer_repository: DesignerRepository,
                  brand_repository: BrandRepository,
                  collection_repository: CollectionRepository,
                  garment_repository: GarmentRepository,
-                 projector: ReadModelProjector | None = None):
+                 projector: ReadModelProjector | None = None,
+                 unit_of_work: UnitOfWork | None = None,
+                 background_projection: bool = True):
         self._designers = designer_repository
         self._brands = brand_repository
         self._collections = collection_repository
         self._garments = garment_repository
         self._projector = projector or _NO_PROJECTION
+        self._uow = unit_of_work or _NO_TRANSACTION
+        self._background_projection = background_projection
 
     def save_batch(self, batch: GenerationBatchDto) -> int:
         designers = [DesignerMapper.from_dto(d) for d in batch.designers]
@@ -498,19 +720,101 @@ class DataGenerationService:
         collections = [CollectionMapper.from_dto(c) for c in batch.collections]
         garments = [GarmentMapper.from_dto(g) for g in batch.garments]
 
-        started = time.perf_counter()
-        # Порядок важливий: посилання ведуть лише на вже записані сутності
-        inserted = sum(repository.create_many(entities) for repository, entities in (
-            (self._designers, designers), (self._brands, brands),
-            (self._collections, collections), (self._garments, garments)) if entities)
-        mongo_ms = (time.perf_counter() - started) * 1000
+        def touch_references():
+            # Посилання на сутності з попередніх пакетів. У транзакції паралельне видалення цілі
+            # через API конфліктує з нею (WriteConflict → повтор). Без транзакції touch() іде
+            # ПІСЛЯ вставки: або видалення вже бачить нові документи і відмовляє (посилання є),
+            # або touch не знаходить ціль — тоді пакет відкочується
+            new_designers = {d.id for d in designers}
+            new_brands = {b.id for b in brands}
+            new_collections = {c.id for c in collections}
+            _require_touched(self._designers, [i for i in
+                             [b.head_designer_id for b in brands] +
+                             [i for c in collections for i in c.designer_ids]
+                             if i not in new_designers], "Designer")
+            _require_touched(self._brands, [c.brand_id for c in collections
+                                            if c.brand_id not in new_brands], "Brand")
+            _require_touched(self._collections, [g.collection_id for g in garments
+                                                 if g.collection_id not in new_collections],
+                             "Collection")
+
+        def insert():
+            # Порядок важливий: посилання ведуть лише на вже записані сутності
+            return sum(repository.create_many(entities) for repository, entities in (
+                (self._designers, designers), (self._brands, brands),
+                (self._collections, collections), (self._garments, garments)) if entities)
+
+        def work():
+            inserted = insert()
+            touch_references()
+            return inserted, self._projector.record(designers, brands, collections)
+
+        def work_without_transaction():
+            entry = self._projector.record(designers, brands, collections)
+            inserted = insert()
+            try:
+                touch_references()
+            except NotFoundError:
+                self._compensate(designers, brands, collections, garments)
+                raise
+            return inserted, entry
 
         started = time.perf_counter()
-        self._projector.project(designers, brands, collections, strict=True, invalidate_cache=False)
-        projection_ms = (time.perf_counter() - started) * 1000
-        log.debug("Пакет %d (нових %d): MongoDB %.1f мс, Elasticsearch+Neo4j %.1f мс",
-                  batch.size(), inserted, mongo_ms, projection_ms)
+        try:
+            inserted, entry = (self._uow.run(work) if self._uow.transactional
+                               else work_without_transaction())
+        except DuplicateIdError:
+            # Попередня спроба цього ж пакета вже зафіксована (транзакція атомарна: або все, або нічого)
+            log.info("Пакет %d уже записано попередньою спробою", batch.size())
+            return batch.size()
+        mongo_ms = (time.perf_counter() - started) * 1000
+
+        # Проєкція — у фоновому потоці (наступний пакет уже пишеться в MongoDB); кеш пошуку
+        # генератор не скидає (TTL), щоб при тисячах записів за секунду кеш працював
+        if self._background_projection:
+            self._projector.project_in_background(designers, brands, collections, entry)
+        else:
+            self._projector.project(designers, brands, collections, entry_id=entry, invalidate_cache=False)
+        log.debug("Пакет %d (нових %d): MongoDB %.1f мс", batch.size(), inserted, mongo_ms)
         return batch.size()
+
+    def _compensate(self, designers, brands, collections, garments) -> None:
+        """Компенсуюча дія замість відкату транзакції: видаляє пакет у зворотному порядку
+        (дочірні раніше за батьківські). У моделі читання пакет ще не потрапив; запис outbox
+        відновлення обробить як порожній (документів у MongoDB уже немає)."""
+        log.warning("Пакет відкочено: ціль посилання видалено паралельно")
+        for repository, entities in ((self._garments, garments), (self._collections, collections),
+                                     (self._brands, brands), (self._designers, designers)):
+            for entity in entities:
+                repository.delete(entity.id)
+
+
+# ---------- Стан кластера (реплікація) ----------
+class ClusterStatusService:
+    """Зводить стан реплік усіх сховищ: який член набору первинний, хто відстає, хто недоступний,
+    і скільки змін чекає в черзі проєкцій. Опитування — паралельне, з короткими тайм-аутами:
+    сторінка стану має відкриватися саме тоді, коли частина кластера лежить."""
+    def __init__(self, sources: list[ClusterStatusRepository], projector: ReadModelProjector):
+        self._sources = sources
+        self._projector = projector
+
+    def status(self) -> ClusterStatusDto:
+        from concurrent.futures import ThreadPoolExecutor
+        started = time.perf_counter()
+
+        def collect(source: ClusterStatusRepository) -> list[ClusterComponentDto]:
+            try:
+                return source.status()
+            except Exception as error:  # noqa: BLE001
+                return [ClusterComponentDto(type(source).__name__, "unknown", "down", str(error)[:200])]
+        with ThreadPoolExecutor(max_workers=max(1, len(self._sources))) as pool:
+            components = [c for part in pool.map(collect, self._sources) for c in part]
+        nodes = sorted({m.node for c in components for m in c.members if m.node})
+        return ClusterStatusDto(
+            components=components, nodes=nodes, outbox_pending=self._projector.pending(),
+            served_by=os.getenv("HOSTNAME") or socket.gethostname(),
+            took_ms=round((time.perf_counter() - started) * 1000, 1))
+
 
 
 # ---------- Моніторинг ----------
@@ -526,10 +830,12 @@ class MonitoringService:
     MIN_SAMPLE_SECONDS = 0.5
 
     def __init__(self, control: WorkerControlRepository, storage: StorageStatsRepository,
-                 search_statistics: SearchStatisticsService):
+                 search_statistics: SearchStatisticsService,
+                 projector: ReadModelProjector | None = None):
         self._control = control
         self._storage = storage
         self._search_statistics = search_statistics
+        self._projector = projector or _NO_PROJECTION
         self._lock = threading.Lock()
         self._previous: tuple[float, int, int, int] | None = None  # час, у БД, згенеровано, прочитано
         self._history: deque[RateSampleDto] = deque(maxlen=self.HISTORY_SIZE)
@@ -615,6 +921,7 @@ class MonitoringService:
             read_latency_ms=self._latency_summary(self._control.latencies("reader")),
             history=history,
             recent_searches=self._search_statistics.recent(15),
+            outbox_pending=self._projector.pending(),
         )
 
     @staticmethod

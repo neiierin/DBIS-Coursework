@@ -3,11 +3,11 @@ from uuid import UUID
 
 from fashion.application.dto import *  # noqa: F401,F403
 from fashion.application.ports_in import (
-    AnalyticsUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
+    AnalyticsUseCase, ClusterUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
     MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
 from fashion.application.services import (
-    BrandInformationService, BrandRecommendationService, CollaborationService,
+    BrandInformationService, BrandRecommendationService, ClusterStatusService, CollaborationService,
     CollectionInformationService, DataGenerationService, DesignerInformationService,
     FullTextSearchService, GarmentInformationService, MonitoringService, SearchCacheService,
     SearchStatisticsService, ShardMapReduceService,
@@ -33,11 +33,12 @@ class DesignerFacade(DesignerUseCase):
     def list_designers(self, page: int, size: int) -> list[DesignerDto]:
         return self._information.get_all(page, size)
 
-    def update_designer(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto:
-        return self._information.update(designer_id, dto)
+    def update_designer(self, designer_id: UUID, dto: DesignerCreateDto,
+                   expected_version: int | None = None) -> DesignerDto:
+        return self._information.update(designer_id, dto, expected_version)
 
-    def delete_designer(self, designer_id: UUID) -> None:
-        self._information.delete(designer_id)
+    def delete_designer(self, designer_id: UUID, expected_version: int | None = None) -> None:
+        self._information.delete(designer_id, expected_version)
 
 
 class BrandFacade(BrandUseCase):
@@ -63,11 +64,12 @@ class BrandFacade(BrandUseCase):
     def list_brands(self, page: int, size: int) -> list[BrandDto]:
         return self._information.get_all(page, size)
 
-    def update_brand(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto:
-        return self._information.update(brand_id, dto)
+    def update_brand(self, brand_id: UUID, dto: BrandCreateDto,
+                   expected_version: int | None = None) -> BrandDto:
+        return self._information.update(brand_id, dto, expected_version)
 
-    def delete_brand(self, brand_id: UUID) -> None:
-        self._information.delete(brand_id)
+    def delete_brand(self, brand_id: UUID, expected_version: int | None = None) -> None:
+        self._information.delete(brand_id, expected_version)
 
 
 class CollectionFacade(CollectionUseCase):
@@ -95,20 +97,19 @@ class CollectionFacade(CollectionUseCase):
     def filter_collections(self, f: CollectionFilterDto) -> list[CollectionDto]:
         return self._information.filter(f)
 
-    def update_collection(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto:
-        return self._information.update(collection_id, dto)
+    def update_collection(self, collection_id: UUID, dto: CollectionCreateDto,
+                   expected_version: int | None = None) -> CollectionDto:
+        return self._information.update(collection_id, dto, expected_version)
 
-    def delete_collection(self, collection_id: UUID) -> None:
-        # Каскад: моделі одягу без колекції не мають сенсу
-        for garment in self._garments.get_by_collection(collection_id):
-            self._garments.delete(garment.id)
-        self._information.delete(collection_id)
+    def delete_collection(self, collection_id: UUID, expected_version: int | None = None) -> None:
+        # Каскад: колекція і всі її моделі одягу видаляються однією транзакцією
+        self._information.delete(collection_id, expected_version)
 
     def add_garment(self, dto: GarmentCreateDto) -> GarmentDto:
         return self._garments.create(dto)
 
-    def delete_garment(self, garment_id: UUID) -> None:
-        self._garments.delete(garment_id)
+    def delete_garment(self, garment_id: UUID, expected_version: int | None = None) -> None:
+        self._garments.delete(garment_id, expected_version)
 
     def sample_collection_ids(self, count: int) -> list[UUID]:
         return self._information.sample_ids(count)
@@ -206,3 +207,11 @@ class MonitoringFacade(MonitoringUseCase, WorkerUseCase):
     def report(self, worker: str, counters: dict[str, int],
                latencies_ms: list[float] | None = None) -> None:
         self._monitoring.report(worker, counters, latencies_ms)
+
+
+class ClusterFacade(ClusterUseCase):
+    def __init__(self, cluster: ClusterStatusService):
+        self._cluster = cluster
+
+    def cluster_status(self) -> ClusterStatusDto:
+        return self._cluster.status()

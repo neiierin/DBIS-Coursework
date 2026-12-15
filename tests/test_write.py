@@ -5,7 +5,8 @@ from uuid import UUID
 import pytest
 from bson.binary import Binary, UuidRepresentation
 
-from fashion.adapters.outbound import MONGO_SHARD_KEYS, mongo_client
+from fashion.adapters.migrations import MONGO_SHARD_KEYS
+from fashion.adapters.outbound import mongo_client
 
 
 def _shard_clients(app) -> dict:

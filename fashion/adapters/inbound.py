@@ -8,8 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
 from fashion.application.dto import *  # noqa: F401,F403
+from fashion.application.errors import NotFoundError, ValidationFailedError
 from fashion.application.ports_in import (
-    AnalyticsUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
+    AnalyticsUseCase, BrandUseCase, ClusterUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
     MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
 from fashion.domain.models import SEASON_LABELS, SEASONS
@@ -30,11 +31,12 @@ class BrandController:
     def list(self, page: int = 0, size: int = 20) -> list[BrandDto]:        # GET    /api/brands
         return self._facade.list_brands(page, size)
 
-    def update(self, brand_id: UUID, dto: BrandCreateDto) -> BrandDto:      # PUT    /api/brands/{id}
-        return self._facade.update_brand(brand_id, dto)
+    # PUT /api/brands/{id}; version — із заголовка If-Match (оптимістичне блокування)
+    def update(self, brand_id: UUID, dto: BrandCreateDto, version: int | None = None) -> BrandDto:
+        return self._facade.update_brand(brand_id, dto, version)
 
-    def delete(self, brand_id: UUID) -> None:                               # DELETE /api/brands/{id}
-        self._facade.delete_brand(brand_id)
+    def delete(self, brand_id: UUID, version: int | None = None) -> None:   # DELETE /api/brands/{id}
+        self._facade.delete_brand(brand_id, version)
 
 
 class DesignerController:
@@ -50,11 +52,12 @@ class DesignerController:
     def list(self, page: int = 0, size: int = 20) -> list[DesignerDto]:     # GET    /api/designers
         return self._facade.list_designers(page, size)
 
-    def update(self, designer_id: UUID, dto: DesignerCreateDto) -> DesignerDto:  # PUT /api/designers/{id}
-        return self._facade.update_designer(designer_id, dto)
+    def update(self, designer_id: UUID, dto: DesignerCreateDto,            # PUT /api/designers/{id}
+               version: int | None = None) -> DesignerDto:
+        return self._facade.update_designer(designer_id, dto, version)
 
-    def delete(self, designer_id: UUID) -> None:                            # DELETE /api/designers/{id}
-        self._facade.delete_designer(designer_id)
+    def delete(self, designer_id: UUID, version: int | None = None) -> None:  # DELETE /api/designers/{id}
+        self._facade.delete_designer(designer_id, version)
 
 
 class CollectionController:
@@ -73,19 +76,21 @@ class CollectionController:
             CollectionFilterDto(season=season or None, year=year, style=style or None,
                                 page=page, size=size))
 
-    def update(self, collection_id: UUID, dto: CollectionCreateDto) -> CollectionDto:
-        return self._facade.update_collection(collection_id, dto)          # PUT    /api/collections/{id}
+    def update(self, collection_id: UUID, dto: CollectionCreateDto,
+               version: int | None = None) -> CollectionDto:               # PUT    /api/collections/{id}
+        return self._facade.update_collection(collection_id, dto, version)
 
-    def delete(self, collection_id: UUID) -> None:                          # DELETE /api/collections/{id}
-        self._facade.delete_collection(collection_id)
+    def delete(self, collection_id: UUID, version: int | None = None) -> None:  # DELETE /api/collections/{id}
+        self._facade.delete_collection(collection_id, version)              # разом з моделями одягу
 
     def add_garment(self, collection_id: UUID, dto: GarmentCreateDto) -> GarmentDto:
         # POST /api/collections/{id}/garments: колекцію визначає шлях запиту, а не тіло
         dto.collection_id = collection_id
         return self._facade.add_garment(dto)
 
-    def delete_garment(self, collection_id: UUID, garment_id: UUID) -> None:
-        self._facade.delete_garment(garment_id)                             # DELETE .../garments/{gid}
+    def delete_garment(self, collection_id: UUID, garment_id: UUID,       # DELETE .../garments/{gid}
+                       version: int | None = None) -> None:
+        self._facade.delete_garment(garment_id, version)
 
 
 class SearchController:
@@ -132,6 +137,14 @@ class MonitorController:
 
     def set_rates(self, generator: float | None, reader: float | None) -> WorkerRatesDto:
         return self._facade.set_rates(generator, reader)                    # PUT /api/monitor/rates
+
+
+class ClusterController:
+    def __init__(self, facade: ClusterUseCase):
+        self._facade = facade
+
+    def status(self) -> ClusterStatusDto:                                   # GET /api/cluster
+        return self._facade.cluster_status()
 
 
 #Генератор даних
@@ -311,6 +324,12 @@ class DataGenerator:
                 self._unreported["batches"] += 1
                 if attempt:
                     log.info("Пакет із %d записів записано з %d-ї спроби", batch.size(), attempt + 1)
+                return True
+            except (NotFoundError, ValidationFailedError) as error:
+                # Пакет посилається на сутність, яку щойно видалили через API (транзакція це
+                # помітила й відкотилася), — повтор не допоможе: пакет відкидається цілком
+                log.warning("Пакет із %d записів відхилено: %s", batch.size(), error)
+                self._unreported["rejected"] += batch.size()
                 return True
             except Exception as error:  # noqa: BLE001 — збій будь-якої БД: пакет не губимо
                 attempt += 1

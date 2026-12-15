@@ -17,6 +17,7 @@ class DesignerDto:
     name: str
     biography: str
     style: str
+    version: int = 1   # для If-Match: оновлення зі старою версією відхиляється (412)
 
 
 @dataclass
@@ -50,6 +51,7 @@ class BrandDto:
     name: str
     head_designer_id: UUID
     style_category: str
+    version: int = 1
 
 
 @dataclass
@@ -85,6 +87,7 @@ class CollectionDto:
     video_url: str
     brand_id: UUID
     designer_ids: list[UUID]
+    version: int = 1
 
 
 @dataclass
@@ -111,6 +114,7 @@ class GarmentDto:
     type: str
     name: str
     material: str
+    version: int = 1
 
 
 @dataclass
@@ -286,3 +290,46 @@ class MonitorStatsDto:
     read_latency_ms: dict[str, float]
     history: list[RateSampleDto] = field(default_factory=list)
     recent_searches: list[SearchLogEntryDto] = field(default_factory=list)
+    outbox_pending: int = 0       # зміни, що чекають проєкції в Elasticsearch/Neo4j
+
+
+#Черга проєкцій (transactional outbox)
+@dataclass
+class OutboxEntryDto:
+    """Запис черги: які сутності змінено в MongoDB і ще не перенесено в моделі читання.
+    Зберігаються лише id — під час повтору проєкція бере поточний стан документа."""
+    id: UUID
+    designer_ids: list[UUID] = field(default_factory=list)
+    brand_ids: list[UUID] = field(default_factory=list)
+    collection_ids: list[UUID] = field(default_factory=list)
+    removed: list[tuple[str, UUID]] = field(default_factory=list)   # (тип сутності, id)
+    attempts: int = 0
+
+
+#Стан кластера (реплікація)
+@dataclass
+class ReplicaMemberDto:
+    host: str
+    node: str                     # «сервер» (node1..node4), на якому живе член набору
+    state: str                    # PRIMARY | SECONDARY | DOWN | master | replica | ...
+    healthy: bool
+    lag_s: float | None = None    # відставання від первинного вузла, с
+    detail: str = ""
+
+
+@dataclass
+class ClusterComponentDto:
+    name: str                     # cfgrs, shard1rs, elasticsearch, redis, neo4j, mongos
+    kind: str                     # mongo-rs | mongos | elasticsearch | redis | neo4j
+    status: str                   # ok | degraded | down
+    detail: str
+    members: list[ReplicaMemberDto] = field(default_factory=list)
+
+
+@dataclass
+class ClusterStatusDto:
+    components: list[ClusterComponentDto]
+    nodes: list[str]
+    outbox_pending: int
+    served_by: str                # який вебвузол відповів (за балансувальником)
+    took_ms: float

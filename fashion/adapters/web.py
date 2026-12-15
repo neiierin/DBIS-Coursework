@@ -4,12 +4,15 @@
 -> *Service -> *Repository (порт) -> адаптер MongoDB / Elasticsearch / Neo4j / Redis -> БД і назад.
 """
 import logging
+import os
+import re
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
 from elastic_transport import ConnectionError as EsConnectionError
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -17,14 +20,15 @@ from pymongo.errors import ConnectionFailure, PyMongoError
 from redis import RedisError
 
 from fashion.adapters.inbound import (
-    AnalyticsController, BrandController, CollectionController, DesignerController,
-    MonitorController, RecommendationController, SearchController,
+    AnalyticsController, BrandController, ClusterController, CollectionController,
+    DesignerController, MonitorController, RecommendationController, SearchController,
 )
 from fashion.application.dto import (
     BrandCreateDto, CollectionCreateDto, DesignerCreateDto, GarmentCreateDto,
 )
 from fashion.application.errors import (
-    DependencyUnavailableError, IntegrityViolationError, NotFoundError,
+    ConcurrentModificationError, DependencyUnavailableError, IntegrityViolationError, NotFoundError,
+    ValidationFailedError,
 )
 from fashion.domain.models import SEASON_LABELS
 
@@ -46,6 +50,21 @@ class Controllers:
     analytics: AnalyticsController
     recommendations: RecommendationController
     monitor: MonitorController | None
+    cluster: ClusterController | None = None
+
+
+def _version(if_match: str | None) -> int | None:
+    """If-Match: "3" або W/"3" -> 3. Без заголовка — оновлення без перевірки версії."""
+    if not if_match or if_match.strip() == "*":
+        return None
+    match = re.fullmatch(r'\s*(?:W/)?"?(\d+)"?\s*', if_match)
+    if not match:
+        raise ValueError("If-Match має містити версію документа, наприклад \"3\"")
+    return int(match.group(1))
+
+
+def _etag(response: Response, version: int):
+    response.headers["ETag"] = f'"{version}"'
 
 
 class RatesRequest(BaseModel):
@@ -55,6 +74,21 @@ class RatesRequest(BaseModel):
 
 def create_app(c: Controllers) -> FastAPI:
     app = FastAPI(title="Fashion DBIS", description="Модні бренди та дизайнери: колекції, моделі одягу")
+    served_by = os.getenv("HOSTNAME") or socket.gethostname()
+
+    @app.middleware("http")
+    async def served_by_header(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Served-By"] = served_by   # який вебвузол відповів (за балансувальником)
+        return response
+
+    @app.exception_handler(ConcurrentModificationError)
+    async def precondition_failed(_: Request, error: ConcurrentModificationError):
+        return JSONResponse(status_code=412, content={"detail": str(error), "current_version": error.actual})
+
+    @app.exception_handler(ValidationFailedError)
+    async def invalid(_: Request, error: ValidationFailedError):
+        return JSONResponse(status_code=422, content={"detail": str(error)})
 
     @app.exception_handler(NotFoundError)
     async def not_found(_: Request, error: NotFoundError):
@@ -102,20 +136,25 @@ def create_app(c: Controllers) -> FastAPI:
         return c.designers.list(page, size)
 
     @app.get("/api/designers/{designer_id}", response_model=None)
-    def get_designer(designer_id: UUID):
-        return c.designers.get(designer_id)
+    def get_designer(designer_id: UUID, response: Response):
+        details = c.designers.get(designer_id)
+        _etag(response, details.designer.version)
+        return details
 
     @app.post("/api/designers", status_code=201, response_model=None)
     def create_designer(dto: DesignerCreateDto):
         return c.designers.create(dto)
 
     @app.put("/api/designers/{designer_id}", response_model=None)
-    def update_designer(designer_id: UUID, dto: DesignerCreateDto):
-        return c.designers.update(designer_id, dto)
+    def update_designer(designer_id: UUID, dto: DesignerCreateDto, response: Response,
+                        if_match: str | None = Header(None)):
+        updated = c.designers.update(designer_id, dto, _version(if_match))
+        _etag(response, updated.version)
+        return updated
 
     @app.delete("/api/designers/{designer_id}", status_code=204, response_model=None)
-    def delete_designer(designer_id: UUID):
-        c.designers.delete(designer_id)
+    def delete_designer(designer_id: UUID, if_match: str | None = Header(None)):
+        c.designers.delete(designer_id, _version(if_match))
 
     # Бренди
     @app.get("/api/brands", response_model=None)
@@ -123,8 +162,10 @@ def create_app(c: Controllers) -> FastAPI:
         return c.brands.list(page, size)
 
     @app.get("/api/brands/{brand_id}", response_model=None)
-    def get_brand(brand_id: UUID):
-        return c.brands.get(brand_id)
+    def get_brand(brand_id: UUID, response: Response):
+        details = c.brands.get(brand_id)
+        _etag(response, details.brand.version)
+        return details
 
     @app.get("/api/brands/{brand_id}/recommendations", response_model=None)
     def brand_recommendations(brand_id: UUID):
@@ -135,12 +176,15 @@ def create_app(c: Controllers) -> FastAPI:
         return c.brands.create(dto)
 
     @app.put("/api/brands/{brand_id}", response_model=None)
-    def update_brand(brand_id: UUID, dto: BrandCreateDto):
-        return c.brands.update(brand_id, dto)
+    def update_brand(brand_id: UUID, dto: BrandCreateDto, response: Response,
+                     if_match: str | None = Header(None)):
+        updated = c.brands.update(brand_id, dto, _version(if_match))
+        _etag(response, updated.version)
+        return updated
 
     @app.delete("/api/brands/{brand_id}", status_code=204, response_model=None)
-    def delete_brand(brand_id: UUID):
-        c.brands.delete(brand_id)
+    def delete_brand(brand_id: UUID, if_match: str | None = Header(None)):
+        c.brands.delete(brand_id, _version(if_match))
 
     # Колекції та моделі одягу
     @app.get("/api/collections", response_model=None)
@@ -150,20 +194,25 @@ def create_app(c: Controllers) -> FastAPI:
         return c.collections.filter(season, year, style, page, size)
 
     @app.get("/api/collections/{collection_id}", response_model=None)
-    def get_collection(collection_id: UUID):
-        return c.collections.get(collection_id)
+    def get_collection(collection_id: UUID, response: Response):
+        details = c.collections.get(collection_id)
+        _etag(response, details.collection.version)
+        return details
 
     @app.post("/api/collections", status_code=201, response_model=None)
     def create_collection(dto: CollectionCreateDto):
         return c.collections.create(dto)
 
     @app.put("/api/collections/{collection_id}", response_model=None)
-    def update_collection(collection_id: UUID, dto: CollectionCreateDto):
-        return c.collections.update(collection_id, dto)
+    def update_collection(collection_id: UUID, dto: CollectionCreateDto, response: Response,
+                          if_match: str | None = Header(None)):
+        updated = c.collections.update(collection_id, dto, _version(if_match))
+        _etag(response, updated.version)
+        return updated
 
     @app.delete("/api/collections/{collection_id}", status_code=204, response_model=None)
-    def delete_collection(collection_id: UUID):
-        c.collections.delete(collection_id)
+    def delete_collection(collection_id: UUID, if_match: str | None = Header(None)):
+        c.collections.delete(collection_id, _version(if_match))
 
     @app.post("/api/collections/{collection_id}/garments", status_code=201, response_model=None)
     def add_garment(collection_id: UUID, dto: GarmentCreateDto):
@@ -171,8 +220,8 @@ def create_app(c: Controllers) -> FastAPI:
 
     @app.delete("/api/collections/{collection_id}/garments/{garment_id}", status_code=204,
                 response_model=None)
-    def delete_garment(collection_id: UUID, garment_id: UUID):
-        c.collections.delete_garment(collection_id, garment_id)
+    def delete_garment(collection_id: UUID, garment_id: UUID, if_match: str | None = Header(None)):
+        c.collections.delete_garment(collection_id, garment_id, _version(if_match))
 
     @app.get("/api/garments/{garment_id}", response_model=None)
     def get_garment(garment_id: UUID):
@@ -217,6 +266,17 @@ def create_app(c: Controllers) -> FastAPI:
             return c.monitor.set_rates(body.generator, body.reader)
         except ValueError as error:
             return JSONResponse(status_code=422, content={"detail": str(error)})
+
+    # Стан реплік усіх сховищ
+    @app.get("/api/cluster", response_model=None)
+    def cluster_status():
+        if c.cluster is None:
+            return JSONResponse(status_code=503, content={"detail": "Стан кластера недоступний"})
+        return c.cluster.status()
+
+    @app.exception_handler(ValueError)
+    async def bad_value(_: Request, error: ValueError):
+        return JSONResponse(status_code=400, content={"detail": str(error)})
 
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
     return app

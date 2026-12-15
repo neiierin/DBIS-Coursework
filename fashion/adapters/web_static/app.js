@@ -36,6 +36,8 @@ const FLOWS = {
   search: ["GET /api/search", "SearchController.search", "SearchFacade",
     "SearchCacheService → FullTextSearchService", "RedisCacheRepository → ElasticsearchSearchRepository",
     "Redis → Elasticsearch"],
+  cluster: ["GET /api/cluster", "ClusterController.status", "ClusterFacade", "ClusterStatusService",
+    "Mongo/Elasticsearch/Redis/Neo4jClusterStatusRepository", "replSetGetStatus · _cat/nodes · Sentinel · RETURN 1"],
   analytics: ["GET /api/analytics/materials", "AnalyticsController", "AnalyticsFacade",
     "ShardMapReduceService (reduce)", "MongoShardQueryRepository (map)", "shard1rs · shard2rs · shard3rs"],
 };
@@ -553,6 +555,66 @@ async function runMapReduce() {
   }
 }
 
+// ---------- Кластер: репліки та відмовостійкість ----------
+const COMPONENT_LABELS = {
+  mongos: "MongoDB: маршрутизатори", cfgrs: "MongoDB: config-сервери", shard1rs: "MongoDB: шард 1",
+  shard2rs: "MongoDB: шард 2", shard3rs: "MongoDB: шард 3", elasticsearch: "Elasticsearch",
+  redis: "Redis + Sentinel", neo4j: "Neo4j",
+};
+const STATUS_LABELS = { ok: "усе працює", degraded: "частково недоступний", down: "недоступний", unknown: "невідомо" };
+const stateClass = (m) => !m.healthy ? "down"
+  : ["PRIMARY", "master", "MASTER", "UP"].includes(m.state) ? "primary" : "secondary";
+
+async function clusterPage() {
+  view.innerHTML = `
+    <h1>Кластер</h1>
+    <p class="subtitle">Розміщення реплік по чотирьох «серверах» (node1–node4) і їхній стан щодві секунди.
+      Вимкнення сервера: <code>sh docker/node.sh stop node2</code>, повернення: <code>sh docker/node.sh start node2</code>.</p>
+    <div id="cluster-summary" class="grid tiles4"></div>
+    <div id="cluster-nodes" class="nodes"></div>
+    <h2>Компоненти</h2><div id="cluster-components"></div>`;
+  const refresh = async () => {
+    try {
+      const { data, ms } = await api("/api/cluster");
+      if (!document.getElementById("cluster-nodes")) return;
+      renderCluster(data);
+      showFlow("cluster", ms);
+    } catch (error) {
+      const el = document.getElementById("cluster-summary");
+      if (el) el.innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    }
+  };
+  await refresh();
+  pageTimer = setInterval(refresh, 2000);
+}
+
+function renderCluster(d) {
+  const counts = { ok: 0, degraded: 0, down: 0 };
+  d.components.forEach((c) => { counts[c.status] = (counts[c.status] || 0) + 1; });
+  document.getElementById("cluster-summary").innerHTML = `
+    <div class="stat ok"><b>${counts.ok}</b><span>компонентів працюють повністю</span></div>
+    <div class="stat ${counts.degraded ? "warn" : ""}"><b>${counts.degraded}</b><span>працюють без частини реплік</span></div>
+    <div class="stat ${counts.down ? "bad" : ""}"><b>${counts.down}</b><span>недоступні</span></div>
+    <div class="stat ${d.outbox_pending > 0 ? "warn" : ""}"><b>${fmt(Math.max(d.outbox_pending, 0))}</b>
+      <span>змін чекають проєкції в Elasticsearch / Neo4j</span><small>відповів вебвузол ${esc(d.served_by)} · ${d.took_ms} мс</small></div>`;
+
+  const nodes = d.nodes.length ? d.nodes : ["node1", "node2", "node3", "node4"];
+  document.getElementById("cluster-nodes").innerHTML = nodes.map((node) => {
+    const members = d.components.flatMap((c) => c.members.filter((m) => m.node === node).map((m) => ({ ...m, component: c.name })));
+    const alive = members.filter((m) => m.healthy).length;
+    return `<div class="node ${alive === 0 ? "off" : ""}"><h3>${esc(node)} <small>${alive} з ${members.length} працюють</small></h3>
+      ${members.map((m) => `<div class="member ${stateClass(m)}" title="${esc(m.detail)}">
+        <span>${esc(m.host.split(":")[0])}</span><b>${esc(m.state)}</b>
+        ${m.lag_s ? `<small>відставання ${m.lag_s} с</small>` : ""}</div>`).join("")}</div>`;
+  }).join("");
+
+  document.getElementById("cluster-components").innerHTML = table(
+    [{ label: "Компонент" }, { label: "Стан" }, { label: "Подробиці" }],
+    d.components.map((c) => `<tr><td>${esc(COMPONENT_LABELS[c.name] || c.name)}</td>
+      <td><span class="status ${c.status}">${esc(STATUS_LABELS[c.status] || c.status)}</span></td>
+      <td class="muted">${esc(c.detail)}</td></tr>`));
+}
+
 // ---------- Маршрутизація ----------
 async function route() {
   clearInterval(pageTimer);
@@ -570,6 +632,7 @@ async function route() {
   if (section === "brands") return id ? brandPage(id) : brandsPage(params);
   if (section === "search") return searchPage(params);
   if (section === "analytics") return analyticsPage();
+  if (section === "cluster") return clusterPage();
   location.hash = "#/monitor";
 }
 

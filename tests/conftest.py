@@ -20,6 +20,7 @@ def app():
     from fashion.main import Settings, build_application
     settings = Settings.from_env()
     settings.mongo_db = os.getenv("TEST_MONGO_DB", "fashion_test")
+    settings.background_projection = False   # тести перевіряють ES/Neo4j одразу після save_batch
     if settings.mongo_db == "fashion":
         pytest.exit("Тести не запускаються на робочій базі fashion")
     try:

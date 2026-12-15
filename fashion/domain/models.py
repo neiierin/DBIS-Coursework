@@ -18,6 +18,7 @@ class Designer:
     name: str
     biography: str
     style: str
+    version: int = 1   # оптимістичне блокування: +1 при кожному оновленні
 
 # Brand
 @dataclass
@@ -26,6 +27,7 @@ class Brand:
     name: str
     head_designer_id: UUID
     style_category: str
+    version: int = 1
 
 # Collection
 @dataclass
@@ -39,6 +41,7 @@ class Collection:
     video_url: str
     brand_id: UUID
     designer_ids: list[UUID] = field(default_factory=list)
+    version: int = 1
 
 # Garment
 @dataclass
@@ -48,3 +51,4 @@ class Garment:
     type: str
     name: str
     material: str
+    version: int = 1

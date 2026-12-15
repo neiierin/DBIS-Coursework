@@ -1,0 +1,16 @@
+{
+  "nodes": {
+    "cfg": "node1", "shard1": "node1", "shard3-c": "node1", "mongos": "node1", "es01": "node1",
+    "redis": "node1", "redis-sentinel-1": "node1", "web": "node1",
+    "cfg-b": "node2", "shard1-b": "node2", "shard2": "node2", "es02": "node2", "redis-sentinel-2": "node2",
+    "generator": "node2",
+    "shard1-c": "node3", "shard2-b": "node3", "shard3": "node3", "redis-replica": "node3", "web-2": "node3",
+    "reader": "node3",
+    "cfg-c": "node4", "shard2-c": "node4", "shard3-b": "node4", "mongos-2": "node4", "es03": "node4",
+    "redis-sentinel-3": "node4", "neo4j": "node4"
+  },
+  "addresses": {
+    "172.28.10.11": "redis", "172.28.10.12": "redis-replica",
+    "172.28.10.21": "redis-sentinel-1", "172.28.10.22": "redis-sentinel-2", "172.28.10.23": "redis-sentinel-3"
+  }
+}
