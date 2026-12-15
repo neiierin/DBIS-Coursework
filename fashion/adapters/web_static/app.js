@@ -40,6 +40,8 @@ const FLOWS = {
     "Mongo/Elasticsearch/Redis/Neo4jClusterStatusRepository", "replSetGetStatus · _cat/nodes · Sentinel · RETURN 1"],
   analytics: ["GET /api/analytics/materials", "AnalyticsController", "AnalyticsFacade",
     "ShardMapReduceService (reduce)", "MongoShardQueryRepository (map)", "shard1rs · shard2rs · shard3rs"],
+  logs: ["GET /api/logs", "LogController.search", "LogFacade", "LogService (фільтр, пошук)",
+    "RedisLogStoreRepository (XREVRANGE / XRANGE)", "Redis Stream logs:stream ← усі процеси"],
 };
 
 function showFlow(name, ms) {
@@ -565,54 +567,402 @@ const STATUS_LABELS = { ok: "усе працює", degraded: "частково �
 const stateClass = (m) => !m.healthy ? "down"
   : ["PRIMARY", "master", "MASTER", "UP"].includes(m.state) ? "primary" : "secondary";
 
+// Пульт відмов: вимкнення/ввімкнення «серверів» і окремих контейнерів (fashion/chaos.py)
+const APP_SERVICES = { web: "вебвузол", "web-2": "вебвузол", generator: "генератор", reader: "фоновий читач" };
+let chaos = null;           // { containers: [...] } або null, якщо пульт недоступний
+let lastCluster = null;
+
+async function chaosAction(path, label) {
+  const note = document.getElementById("chaos-note");
+  note.innerHTML = `<span class="loading">${esc(label)}…</span>`;
+  try {
+    const { data, ms } = await api(path, { method: "POST" });
+    note.innerHTML = `✓ ${esc(label)}: ${esc((data.containers || [data.container]).join(", "))} · ${fmt(ms)} мс.
+      Стан оновиться за 2–20 с (вибори первинного вузла, failover Redis).`;
+  } catch (error) {
+    note.innerHTML = `<span class="bad-text">${esc(label)}: ${esc(error.message)}</span>`;
+  }
+  refreshCluster();
+}
+
+async function refreshCluster() {
+  const [cluster, ch, events] = await Promise.allSettled([
+    api("/api/cluster"), api("/api/chaos/containers"),
+    api("/api/logs?level=ERROR&level=WARNING&limit=8"),
+  ]);
+  if (!document.getElementById("cluster-nodes")) return;
+  chaos = ch.status === "fulfilled" ? ch.value.data : null;
+  if (cluster.status === "fulfilled") {
+    lastCluster = cluster.value.data;
+    showFlow("cluster", cluster.value.ms);
+  } else {
+    lastCluster = null;
+    document.getElementById("cluster-summary").innerHTML =
+      `<div class="error" style="grid-column:1/-1">Вебвузли не відповідають: ${esc(cluster.reason.message)}.
+        Якщо вимкнено обидва вузли з вебсерверами (node1 і node3) — увімкніть один із них кнопкою нижче.</div>`;
+  }
+  renderCluster(lastCluster);
+  const feed = document.getElementById("cluster-events");
+  if (events.status === "fulfilled") {
+    feed.innerHTML = events.value.data.entries.length ? events.value.data.entries.map((e) => logRow(e, new URLSearchParams())).join("")
+      : `<p class="muted log-empty">Помилок і попереджень немає.</p>`;
+  }
+}
+
 async function clusterPage() {
   view.innerHTML = `
     <h1>Кластер</h1>
     <p class="subtitle">Розміщення реплік по чотирьох «серверах» (node1–node4) і їхній стан щодві секунди.
-      Вимкнення сервера: <code>sh docker/node.sh stop node2</code>, повернення: <code>sh docker/node.sh start node2</code>.</p>
+      Кнопки на картках вимикають і вмикають цілий сервер або окремий контейнер — так демонструються відмова й відновлення.</p>
     <div id="cluster-summary" class="grid tiles4"></div>
+    <p id="chaos-note" class="chaos-note muted"></p>
     <div id="cluster-nodes" class="nodes"></div>
-    <h2>Компоненти</h2><div id="cluster-components"></div>`;
-  const refresh = async () => {
-    try {
-      const { data, ms } = await api("/api/cluster");
-      if (!document.getElementById("cluster-nodes")) return;
-      renderCluster(data);
-      showFlow("cluster", ms);
-    } catch (error) {
-      const el = document.getElementById("cluster-summary");
-      if (el) el.innerHTML = `<div class="error">${esc(error.message)}</div>`;
-    }
-  };
-  await refresh();
-  pageTimer = setInterval(refresh, 2000);
+    <div class="two-cols">
+      <div><h2>Компоненти</h2><div id="cluster-components"></div></div>
+      <div><h2>Останні помилки й попередження <a class="h-link" href="#/logs?level=ERROR&level=WARNING">усі логи →</a></h2>
+        <div id="cluster-events" class="log-console compact"></div></div>
+    </div>
+    <details class="card scenarios"><summary><b>Сценарії демонстрації відмов</b></summary>
+      <ol>
+        <li><b>Падіння первинного вузла шарду.</b> Зупиніть <code>shard2</code> (PRIMARY) кнопкою ⏻. За ~10–12 с одна з реплік
+          стає PRIMARY, запис триває; у «Логах» видно повтори генератора. Увімкніть — вузол повертається як SECONDARY і доганяє оплог.</li>
+        <li><b>Вимкнення цілого сервера.</b> «Вимкнути сервер» на node2: зникають shard2 (P), репліки shard1, cfg-b, es02, sentinel-2, генератор.
+          Кожен набір реплік зберігає більшість (2 з 3) — дані доступні. «Увімкнути» — усе відновлюється без втручання.</li>
+        <li><b>Відмова Redis master.</b> Зупиніть <code>redis</code> на node1: Sentinel за ~5 с робить master із <code>redis-replica</code>,
+          панель керування і кеш працюють далі; журнал логів дописує записи з буфера.</li>
+        <li><b>Відмова вебвузла.</b> Вимкніть node1 (там <code>web</code>): балансувальник переводить запити на <code>web-2</code> — сторінка
+          продовжує оновлюватися, у підписі «відповів вебвузол» видно web-2.</li>
+        <li><b>Neo4j або Elasticsearch.</b> Зупиніть <code>neo4j</code>: рекомендації повертають 503, а зміни чекають у черзі outbox
+          (лічильник «змін чекають проєкції»); після запуску черга спорожніє сама.</li>
+        <li><b>Втрата більшості.</b> Вимкніть node2 і node3 одночасно: shard2 втрачає більшість і стає лише для читання — запис у нього
+          зупиняється (так і має бути: краще відмовити, ніж втратити дані). Увімкніть один сервер — запис відновиться.</li>
+      </ol></details>
+    <h2>Відмова і відновлення: терміналом</h2>
+    <p class="muted">Те саме без інтерфейсу: <code>sh docker/node.sh stop node2</code> / <code>sh docker/node.sh start node2</code>.</p>`;
+  await refreshCluster();
+  pageTimer = setInterval(refreshCluster, 2000);
+}
+
+function containerFor(host) {
+  if (!chaos) return null;
+  const service = host.split(":")[0];
+  return chaos.containers.find((c) => c.service === service || c.name === service) || null;
+}
+
+function powerButton(c) {
+  if (!c) return "";
+  const running = c.state === "running";
+  return `<button class="power ${running ? "on" : "off"}" title="${running ? "Зупинити" : "Запустити"} ${esc(c.service)}"
+    data-container="${esc(c.name)}" data-verb="${running ? "stop" : "start"}" aria-label="${running ? "Зупинити" : "Запустити"} ${esc(c.service)}">⏻</button>`;
 }
 
 function renderCluster(d) {
-  const counts = { ok: 0, degraded: 0, down: 0 };
-  d.components.forEach((c) => { counts[c.status] = (counts[c.status] || 0) + 1; });
-  document.getElementById("cluster-summary").innerHTML = `
-    <div class="stat ok"><b>${counts.ok}</b><span>компонентів працюють повністю</span></div>
-    <div class="stat ${counts.degraded ? "warn" : ""}"><b>${counts.degraded}</b><span>працюють без частини реплік</span></div>
-    <div class="stat ${counts.down ? "bad" : ""}"><b>${counts.down}</b><span>недоступні</span></div>
-    <div class="stat ${d.outbox_pending > 0 ? "warn" : ""}"><b>${fmt(Math.max(d.outbox_pending, 0))}</b>
-      <span>змін чекають проєкції в Elasticsearch / Neo4j</span><small>відповів вебвузол ${esc(d.served_by)} · ${d.took_ms} мс</small></div>`;
-
-  const nodes = d.nodes.length ? d.nodes : ["node1", "node2", "node3", "node4"];
+  const nodes = ["node1", "node2", "node3", "node4"];
+  if (d) {
+    const counts = { ok: 0, degraded: 0, down: 0 };
+    d.components.forEach((c) => { counts[c.status] = (counts[c.status] || 0) + 1; });
+    document.getElementById("cluster-summary").innerHTML = `
+      <div class="stat ok"><b>${counts.ok}</b><span>компонентів працюють повністю</span></div>
+      <div class="stat ${counts.degraded ? "warn" : ""}"><b>${counts.degraded}</b><span>працюють без частини реплік</span></div>
+      <div class="stat ${counts.down ? "bad" : ""}"><b>${counts.down}</b><span>недоступні</span></div>
+      <div class="stat ${d.outbox_pending > 0 ? "warn" : ""}"><b>${fmt(Math.max(d.outbox_pending, 0))}</b>
+        <span>змін чекають проєкції в Elasticsearch / Neo4j</span><small>відповів вебвузол ${esc(d.served_by)} · ${d.took_ms} мс</small></div>`;
+  }
   document.getElementById("cluster-nodes").innerHTML = nodes.map((node) => {
-    const members = d.components.flatMap((c) => c.members.filter((m) => m.node === node).map((m) => ({ ...m, component: c.name })));
+    const members = d ? d.components.flatMap((c) => c.members.filter((m) => m.node === node).map((m) => ({ ...m, component: c.name }))) : [];
+    const shown = new Set(members.map((m) => containerFor(m.host)?.name).filter(Boolean));
+    const onNode = chaos ? chaos.containers.filter((c) => c.node === node) : [];
+    // контейнери, яких немає серед реплік (вебвузли, генератор, читач, Neo4j, якщо стан не отримано)
+    const extra = onNode.filter((c) => !shown.has(c.name));
+    const runningAll = onNode.filter((c) => c.state === "running").length;
     const alive = members.filter((m) => m.healthy).length;
-    return `<div class="node ${alive === 0 ? "off" : ""}"><h3>${esc(node)} <small>${alive} з ${members.length} працюють</small></h3>
+    const off = chaos ? runningAll === 0 : (members.length && alive === 0);
+    const buttons = chaos ? `<div class="node-actions">
+        ${runningAll ? `<button class="danger small" data-node="${node}" data-verb="stop">Вимкнути сервер</button>` : ""}
+        ${runningAll < onNode.length ? `<button class="small" data-node="${node}" data-verb="start">Увімкнути</button>` : ""}</div>` : "";
+    return `<div class="node ${off ? "off" : ""}"><h3>${esc(node)} <small>${chaos ? `${runningAll} з ${onNode.length} контейнерів` : `${alive} з ${members.length} працюють`}</small></h3>
+      ${buttons}
       ${members.map((m) => `<div class="member ${stateClass(m)}" title="${esc(m.detail)}">
-        <span>${esc(m.host.split(":")[0])}</span><b>${esc(m.state)}</b>
-        ${m.lag_s ? `<small>відставання ${m.lag_s} с</small>` : ""}</div>`).join("")}</div>`;
+        <span>${esc(m.host.split(":")[0])}</span><b>${esc(m.state)} ${powerButton(containerFor(m.host))}</b>
+        ${m.lag_s ? `<small>відставання ${m.lag_s} с</small>` : ""}</div>`).join("")}
+      ${extra.map((c) => `<div class="member ${c.state === "running" ? "app" : "down"}">
+        <span>${esc(c.service)}</span><b>${c.state === "running" ? esc(APP_SERVICES[c.service] || "працює") : "DOWN"} ${powerButton(c)}</b></div>`).join("")}
+      </div>`;
   }).join("");
+  document.querySelectorAll("#cluster-nodes [data-node]").forEach((b) => {
+    b.onclick = () => {
+      const verb = b.dataset.verb;
+      if (verb === "stop" && !confirm(`Вимкнути всі контейнери сервера ${b.dataset.node}?`)) return;
+      chaosAction(`/api/chaos/nodes/${b.dataset.node}/${verb}`, `${verb === "stop" ? "Вимкнення" : "Увімкнення"} ${b.dataset.node}`);
+    };
+  });
+  document.querySelectorAll("#cluster-nodes [data-container]").forEach((b) => {
+    b.onclick = () => chaosAction(`/api/chaos/containers/${b.dataset.container}/${b.dataset.verb}`,
+      `${b.dataset.verb === "stop" ? "Зупинка" : "Запуск"} ${b.dataset.container.replace("fashion-", "")}`);
+  });
+  if (!chaos) {
+    document.getElementById("chaos-note").textContent = document.getElementById("chaos-note").textContent ||
+      "Пульт відмов недоступний (контейнер chaos не запущено) — керуйте вузлами з терміналу: sh docker/node.sh stop node2.";
+  }
+  if (d) {
+    document.getElementById("cluster-components").innerHTML = table(
+      [{ label: "Компонент" }, { label: "Стан" }, { label: "Подробиці" }],
+      d.components.map((c) => `<tr><td>${esc(COMPONENT_LABELS[c.name] || c.name)}</td>
+        <td><span class="status ${c.status}">${esc(STATUS_LABELS[c.status] || c.status)}</span></td>
+        <td class="muted">${esc(c.detail)}</td></tr>`));
+  }
+}
 
-  document.getElementById("cluster-components").innerHTML = table(
-    [{ label: "Компонент" }, { label: "Стан" }, { label: "Подробиці" }],
-    d.components.map((c) => `<tr><td>${esc(COMPONENT_LABELS[c.name] || c.name)}</td>
-      <td><span class="status ${c.status}">${esc(STATUS_LABELS[c.status] || c.status)}</span></td>
-      <td class="muted">${esc(c.detail)}</td></tr>`));
+// ---------- Логи: журнал усіх процесів у реальному часі ----------
+const LOG_LEVEL_NAMES = ["ERROR", "WARNING", "INFO", "DEBUG"];
+const LOG_LEVEL_LABELS = { ERROR: "помилки", WARNING: "попередження", INFO: "інформація", DEBUG: "налагодження" };
+const LOG_PERIODS = [["", "увесь журнал"], ["300", "останні 5 хв"], ["900", "останні 15 хв"], ["3600", "остання година"], ["86400", "останні 24 год"]];
+const LOG_MAX_ROWS = 1500;
+const logState = { entries: [], lastId: null, oldestId: null, exhausted: false, query: null, settings: null };
+
+function logQueryFromForm(form) {
+  const data = new FormData(form);
+  const params = new URLSearchParams();
+  if (data.get("q")) params.set("q", data.get("q"));
+  if (data.get("regex")) params.set("regex", "true");
+  data.getAll("level").forEach((l) => params.append("level", l));
+  if (data.get("service")) params.append("service", data.get("service"));
+  if (data.get("logger")) params.set("logger", data.get("logger"));
+  if (data.get("since")) params.set("since", data.get("since"));
+  return params;
+}
+
+function highlight(text, query) {
+  const safe = esc(text);
+  const q = query.get("q");
+  if (!q) return safe;
+  let pattern;
+  try {
+    pattern = new RegExp(query.get("regex") ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  } catch { return safe; }
+  // підсвічуємо по екранованому тексту: шукаємо збіги в оригіналі і екрануємо частини окремо
+  let out = "", last = 0;
+  for (const m of text.matchAll(pattern)) {
+    if (!m[0]) break;
+    out += esc(text.slice(last, m.index)) + `<mark>${esc(m[0])}</mark>`;
+    last = m.index + m[0].length;
+  }
+  return out + esc(text.slice(last));
+}
+
+function logRow(e, query) {
+  const t = new Date(e.at * 1000);
+  const time = t.toLocaleTimeString("uk-UA") + "." + String(t.getMilliseconds()).padStart(3, "0");
+  const lines = e.message.split("\n");
+  const first = highlight(lines[0], query);
+  const rest = lines.length > 1 ? `<details><summary>ще ${lines.length - 1} рядк.</summary><pre>${highlight(lines.slice(1).join("\n"), query)}</pre></details>` : "";
+  return `<div class="log-row lvl-${esc(e.level)}">
+    <time title="${esc(t.toLocaleString("uk-UA"))}">${time}</time>
+    <span class="lvl">${esc(e.level)}</span>
+    <span class="svc">${esc(e.service)}</span>
+    <span class="lg" title="${esc(e.logger)}">${esc(e.logger)}</span>
+    <span class="msg">${first}${rest}</span></div>`;
+}
+
+function renderLogs() {
+  const consoleEl = document.getElementById("log-console");
+  if (!consoleEl) return;
+  const q = logState.query;
+  consoleEl.innerHTML = logState.entries.length
+    ? logState.entries.map((e) => logRow(e, q)).join("")
+    : `<p class="muted log-empty">Записів за цими умовами немає.</p>`;
+  const counts = { ERROR: 0, WARNING: 0 };
+  logState.entries.forEach((e) => { if (e.level === "ERROR" || e.level === "CRITICAL") counts.ERROR++; else if (e.level === "WARNING") counts.WARNING++; });
+  const s = logState.settings;
+  document.getElementById("log-tiles").innerHTML = `
+    <div class="stat"><b>${fmt(logState.entries.length)}</b><span>записів на екрані</span>
+      <small>${logState.exhausted ? "старіших збігів немає" : "старіші — кнопкою внизу"}</small></div>
+    <div class="stat ${counts.ERROR ? "bad" : "ok"}"><b>${fmt(counts.ERROR)}</b><span>помилок (ERROR) серед них</span></div>
+    <div class="stat ${counts.WARNING ? "warn" : ""}"><b>${fmt(counts.WARNING)}</b><span>попереджень (WARNING)</span></div>
+    <div class="stat"><b>${s ? fmt(s.stream_length) : "—"}</b><span>записів у журналі</span>
+      <small>зберігаються останні ${s ? fmt(s.stream_capacity) : "—"}</small></div>`;
+  document.getElementById("log-more").hidden = logState.exhausted;
+}
+
+async function loadLogs(form, append = false) {
+  const status = document.getElementById("log-status");
+  const params = logQueryFromForm(form);
+  if (!append) { logState.query = params; }
+  const request = new URLSearchParams(logState.query);
+  request.set("limit", "300");
+  if (append && logState.oldestId) request.set("before", logState.oldestId);
+  status.textContent = "Пошук…";
+  try {
+    const { data, ms } = await api(`/api/logs?${request}`);
+    logState.entries = append ? logState.entries.concat(data.entries) : data.entries;
+    logState.exhausted = data.exhausted;
+    if (!append) logState.lastId = data.last_id;
+    logState.oldestId = logState.entries.length ? logState.entries.at(-1).id : null;
+    status.textContent = `переглянуто ${fmt(data.scanned)} записів за ${fmt(data.took_ms, 0)} мс`;
+    renderLogs();
+    showFlow("logs", ms);
+  } catch (error) {
+    status.innerHTML = `<span class="bad-text">${esc(error.message)}</span>`;
+  }
+}
+
+async function pollLogs() {
+  if (!document.getElementById("log-live")?.checked || !logState.query) return;
+  const request = new URLSearchParams(logState.query);
+  request.delete("since");
+  if (logState.lastId) request.set("after", logState.lastId);
+  request.set("limit", "500");
+  try {
+    const { data } = await api(`/api/logs?${request}`);
+    if (data.last_id) logState.lastId = data.last_id;
+    if (data.entries.length) {
+      logState.entries = data.entries.concat(logState.entries).slice(0, LOG_MAX_ROWS);
+      logState.oldestId = logState.entries.at(-1).id;
+      renderLogs();
+    }
+    document.getElementById("log-live-state").textContent = `оновлено ${new Date().toLocaleTimeString("uk-UA")}`;
+  } catch (error) {
+    document.getElementById("log-live-state").innerHTML = `<span class="bad-text">немає зв'язку: ${esc(error.message)}</span>`;
+  }
+}
+
+function renderLogSettings(s) {
+  logState.settings = s;
+  const services = s.services.map((x) => x.service);
+  const serviceSelect = document.querySelector("#log-filters select[name=service]");
+  if (serviceSelect) {
+    const current = serviceSelect.value;
+    serviceSelect.innerHTML = `<option value="">усі процеси</option>` + services.map((x) => `<option ${x === current ? "selected" : ""}>${esc(x)}</option>`).join("");
+  }
+  document.getElementById("logger-list").innerHTML = s.loggers.map((l) => `<option value="${esc(l)}">`).join("");
+  const levelForm = document.getElementById("level-form");
+  const chosenLogger = levelForm.logger.value;
+  levelForm.logger.innerHTML = s.loggers.map((l) => `<option ${l === chosenLogger ? "selected" : ""}>${esc(l)}</option>`).join("");
+  const svc = levelForm.service.value;
+  levelForm.service.innerHTML = `<option value="*">усі процеси</option>` + services.map((x) => `<option ${x === svc ? "selected" : ""}>${esc(x)}</option>`).join("");
+
+  document.getElementById("log-services").innerHTML = s.services.map((x) => `
+    <span class="svc-pill ${x.alive ? "alive" : "gone"}" title="останній сигнал ${new Date(x.last_seen * 1000).toLocaleTimeString("uk-UA")}">
+      ${x.alive ? "●" : "○"} ${esc(x.service)}</span>`).join("") || `<span class="muted">ще жоден процес не надсилав логів</span>`;
+
+  const effective = (logger) => {
+    const o = s.overrides.find((x) => x.logger === logger && x.service === "*");
+    return o ? `<b>${esc(o.level)}</b> <span class="muted">(з інтерфейсу)</span>` : `${esc(s.defaults[logger] || "успадковує")} <span class="muted">(конфігурація)</span>`;
+  };
+  document.getElementById("level-table").innerHTML = table(
+    [{ label: "Логер" }, { label: "Що пише" }, { label: "Рівень у всіх процесах" }, { label: "Окремо для процесу" }, { label: "" }],
+    s.loggers.map((l) => {
+      const perService = s.overrides.filter((x) => x.logger === l && x.service !== "*");
+      const hasOverride = s.overrides.some((x) => x.logger === l);
+      return `<tr><td><code>${esc(l)}</code></td><td class="muted">${esc(LOGGER_HINTS[l] || "")}</td><td>${effective(l)}</td>
+        <td>${perService.map((x) => `<span class="tag">${esc(x.service)}: ${esc(x.level)}
+          <button class="link" data-reset="${esc(l)}" data-service="${esc(x.service)}" title="скинути">×</button></span>`).join("") || `<span class="muted">—</span>`}</td>
+        <td>${hasOverride && s.overrides.some((x) => x.logger === l && x.service === "*")
+          ? `<button class="secondary small" data-reset="${esc(l)}" data-service="*">Скинути</button>` : ""}</td></tr>`;
+    }));
+  document.querySelectorAll("#level-table [data-reset]").forEach((b) => {
+    b.onclick = () => changeLogLevel("DELETE", b.dataset.reset, b.dataset.service);
+  });
+}
+
+const LOGGER_HINTS = {
+  "fashion": "увесь застосунок (батьківський для всіх нижче)",
+  "fashion.db": "усі запити до баз даних; DEBUG — кожен запит, вузол і час",
+  "fashion.db.mongo": "MongoDB: команди, вузол (шард/репліка), мс",
+  "fashion.db.elasticsearch": "Elasticsearch: пошук та індексація",
+  "fashion.db.neo4j": "Neo4j: запити Cypher",
+  "fashion.db.redis": "Redis: кеш пошуку, панель керування",
+  "fashion.web": "HTTP API: помилки 5xx, повільні запити, DEBUG — кожен запит",
+  "fashion.services": "бізнес-логіка, проєкції, черга outbox",
+  "fashion.generator": "генератор даних: пакети, повтори після збою",
+  "fashion.reader": "фонове читання",
+  "fashion.migrations": "міграції схеми",
+  "fashion.main": "запуск процесів, підключення до БД",
+  "uvicorn.access": "журнал доступу вебсервера (INFO — кожен запит)",
+  "uvicorn.error": "вебсервер: старт, зупинка, необроблені помилки",
+};
+
+async function changeLogLevel(method, logger, service, level) {
+  try {
+    const { data } = method === "PUT"
+      ? await api("/api/logs/levels", { method, headers: { "content-type": "application/json" }, body: JSON.stringify({ logger, level, service }) })
+      : await api(`/api/logs/levels?${new URLSearchParams({ logger, service })}`, { method });
+    renderLogSettings(data);
+    document.getElementById("level-note").textContent =
+      `Застосовано. Процеси підхоплять зміну протягом ~2 с (${new Date().toLocaleTimeString("uk-UA")}).`;
+  } catch (error) { alert(error.message); }
+}
+
+async function logsPage(params) {
+  if (!meta.logs_enabled) {
+    view.innerHTML = `<h1>Логи</h1><div class="error">Redis не підключено — спільний журнал недоступний. Логи є у файлах ./logs/*.log.</div>`;
+    return;
+  }
+  view.innerHTML = `
+    <h1>Логи</h1>
+    <p class="subtitle">Спільний журнал усіх процесів — вебвузлів, генератора, фонового читача — у реальному часі.
+      Рівні логування змінюються внизу сторінки без перезапуску. Активні процеси: <span id="log-services"></span></p>
+    <div id="log-tiles" class="grid tiles4"></div>
+    <form id="log-filters" class="filters log-filters" autocomplete="off">
+      <label class="grow">Пошук у тексті <input name="q" type="search" placeholder="напр.: недоступн, shard2, Traceback" value="${esc(params.get("q") || "")}"></label>
+      <label class="check"><input type="checkbox" name="regex"> регулярний вираз</label>
+      <fieldset class="levels"><legend>Рівні</legend>
+        ${LOG_LEVEL_NAMES.map((l) => `<label class="lvl-chip lvl-${l}"><input type="checkbox" name="level" value="${l}" ${params.getAll("level").length ? (params.getAll("level").includes(l) ? "checked" : "") : (l !== "DEBUG" ? "checked" : "")}>
+          ${l} <small>${LOG_LEVEL_LABELS[l]}</small></label>`).join("")}
+      </fieldset>
+      <label>Процес <select name="service"><option value="">усі процеси</option></select></label>
+      <label>Логер (префікс) <input name="logger" list="logger-list" placeholder="fashion.db" value="${esc(params.get("logger") || "")}"></label>
+      <datalist id="logger-list"></datalist>
+      <label>Період <select name="since">${LOG_PERIODS.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>
+      <button>Знайти</button>
+      <button type="button" class="secondary" id="log-reset">Скинути фільтри</button>
+    </form>
+    <div class="log-toolbar">
+      <label class="check"><input type="checkbox" id="log-live" checked> живе оновлення (щосекунди)</label>
+      <span id="log-live-state" class="muted"></span>
+      <span id="log-status" class="muted"></span>
+    </div>
+    <div id="log-console" class="log-console" role="log" aria-live="off"></div>
+    <p><button id="log-more" class="secondary" hidden>Завантажити старіші</button></p>
+
+    <h2>Рівні логування</h2>
+    <div class="card">
+      <form id="level-form" class="filters" style="margin:0">
+        <label>Логер <select name="logger"></select></label>
+        <label>Де <select name="service"><option value="*">усі процеси</option></select></label>
+        <label>Рівень <select name="level">${["ERROR", "WARNING", "INFO", "DEBUG"].map((l) => `<option ${l === "DEBUG" ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <button>Застосувати</button>
+      </form>
+      <p id="level-note" class="muted" style="margin:10px 0 0">Рівень пропускає повідомлення цього рівня і серйозніші:
+        ERROR — лише помилки; WARNING — + попередження; INFO — + звичайні події; DEBUG — усе, зокрема кожен запит до БД.</p>
+    </div>
+    <div id="level-table"></div>`;
+
+  const form = document.getElementById("log-filters");
+  if (params.get("service")) form.service.innerHTML += `<option selected>${esc(params.get("service"))}</option>`;
+  form.onsubmit = (event) => { event.preventDefault(); loadLogs(form); };
+  form.querySelectorAll("input[type=checkbox], select").forEach((el) => { el.onchange = () => loadLogs(form); });
+  document.getElementById("log-reset").onclick = () => {
+    form.reset();
+    form.querySelectorAll("input[name=level]").forEach((c) => { c.checked = c.value !== "DEBUG"; });
+    loadLogs(form);
+  };
+  document.getElementById("log-more").onclick = () => loadLogs(form, true);
+  document.getElementById("level-form").onsubmit = (event) => {
+    event.preventDefault();
+    const f = event.target;
+    changeLogLevel("PUT", f.logger.value, f.service.value, f.level.value);
+  };
+
+  try { renderLogSettings((await api("/api/logs/settings")).data); } catch (error) { /* журнал покаже помилку нижче */ }
+  await loadLogs(form);
+  let tick = 0;
+  pageTimer = setInterval(async () => {
+    await pollLogs();
+    if (++tick % 5 === 0) {
+      try { renderLogSettings((await api("/api/logs/settings")).data); } catch { /* наступного разу */ }
+    }
+  }, 1000);
 }
 
 // ---------- Маршрутизація ----------
@@ -633,8 +983,27 @@ async function route() {
   if (section === "search") return searchPage(params);
   if (section === "analytics") return analyticsPage();
   if (section === "cluster") return clusterPage();
+  if (section === "logs") return logsPage(params);
   location.hash = "#/monitor";
 }
 
 window.addEventListener("hashchange", route);
 api("/api/meta").then(({ data }) => { meta = data; }).catch(() => {}).finally(route);
+
+// ---------- Індикатор стану кластера в шапці ----------
+async function refreshHealth() {
+  const el = document.getElementById("health");
+  try {
+    const { data } = await api("/api/cluster");
+    const bad = data.components.filter((c) => c.status !== "ok");
+    const down = bad.filter((c) => c.status === "down");
+    el.className = `health ${down.length ? "down" : bad.length ? "degraded" : "ok"}`;
+    el.innerHTML = `${down.length ? "○" : bad.length ? "◐" : "●"}&nbsp;${down.length ? `недоступно: ${down.length}` : bad.length ? `без частини реплік: ${bad.length}` : "усе працює"}<small>${esc(data.served_by)}</small>`;
+    el.title = bad.length ? bad.map((c) => `${COMPONENT_LABELS[c.name] || c.name}: ${c.detail}`).join("\n") : "Усі компоненти працюють";
+  } catch (error) {
+    el.className = "health down";
+    el.innerHTML = `○&nbsp;немає зв'язку з сервером`;
+  }
+}
+refreshHealth();
+setInterval(refreshHealth, 10000);

@@ -12,7 +12,8 @@ from uuid import UUID, uuid4
 from fashion.application.dto import (
     BrandCreateDto, BrandDto, ClusterComponentDto, ClusterStatusDto, CollaborationDto,
     CollectionCreateDto, CollectionDto, CollectionFilterDto, DesignerCreateDto, DesignerDto,
-    GarmentCreateDto, GarmentDto, GenerationBatchDto, MapReduceResultDto, MaterialStatDto,
+    GarmentCreateDto, GarmentDto, GenerationBatchDto, LogEntryDto, LogLevelDto, LogQueryDto,
+    LogSearchResultDto, LogServiceDto, LogSettingsDto, MapReduceResultDto, MaterialStatDto,
     MonitorStatsDto, OutboxEntryDto, RateSampleDto, SearchHitDto, SearchLogEntryDto,
     SearchRequestDto, SearchResultDto, ShardDistributionDto, ShardMapResultDto, ShardSummaryDto,
     SimilarBrandDto, WorkerRatesDto,
@@ -25,7 +26,7 @@ from fashion.application.mappers import (
 )
 from fashion.application.ports_out import (
     BrandRepository, CacheRepository, ClusterStatusRepository, CollectionRepository,
-    DesignerRepository, GarmentRepository, ProjectionOutboxRepository,
+    DesignerRepository, GarmentRepository, LogStoreRepository, ProjectionOutboxRepository,
     RecommendationGraphRepository, RelationGraphRepository, SearchIndexRepository,
     SearchLogRepository, ShardQueryRepository, StorageStatsRepository, UnitOfWork,
     WorkerControlRepository,
@@ -95,6 +96,8 @@ class ReadModelProjector:
         self._background: queue.Queue | None = None
         self._background_lock = threading.Lock()
         self.deferred = 0      # пакетів, переданих відновленню з outbox через переповнену чергу
+        self._stopped = threading.Event()
+        self._open_until: dict[str, float] = {}   # сховище -> до якого моменту запобіжник відкрито
 
     BACKGROUND_QUEUE = 20          # пакетів у черзі фонової проєкції (≈2 с запису генератора)
     RECOVERY_MIN_AGE_S = 15.0      # outbox-записи молодші за це ще може обробляти фонова проєкція
@@ -120,14 +123,18 @@ class ReadModelProjector:
         ok = True
         try:
             if self._search_index and (designers or collections):
-                self._search_index.index_many(list(designers), list(collections), wait_for_search)
+                self._guarded("elasticsearch", strict, lambda: self._search_index.index_many(
+                    list(designers), list(collections), wait_for_search))
             if self._graph:
-                self._graph.save_graph(list(designers), list(brands), list(collections))
+                self._guarded("neo4j", strict, lambda: self._graph.save_graph(
+                    list(designers), list(brands), list(collections)))
         except Exception as error:  # noqa: BLE001 — будь-який збій моделі читання
             if strict:
                 raise
             ok = False
-            if entry_id:
+            if isinstance(error, DependencyUnavailableError):
+                log.debug("Проєкцію відкладено (черга outbox %s): %s", entry_id, error)
+            elif entry_id:
                 log.warning("Проєкцію відкладено (черга outbox %s): %s", entry_id, error)
             else:
                 log.error("Проєкцію в Elasticsearch/Neo4j не оновлено: %s", error)
@@ -137,23 +144,45 @@ class ReadModelProjector:
             self.invalidate_search_cache()
         return ok
 
+    BREAKER_SECONDS = 15.0   # стільки після збою сховище не викликається з шляху запиту
+
+    def _guarded(self, store: str, strict: bool, call) -> None:
+        """Запобіжник (circuit breaker): після збою сховища запити користувачів BREAKER_SECONDS
+        його не чекають — проєкція одразу лишається в outbox. Без цього кожен запис через API
+        під час відмови Neo4j тривав ≈8 с (тайм-аут з'єднання + повтори драйвера), а одразу
+        після його старту — до 19 с. strict=True (фонове відновлення, reindex) викликає
+        сховище завжди: так перевіряється, чи воно повернулося, і запобіжник знімається."""
+        if not strict and time.monotonic() < self._open_until.get(store, 0.0):
+            raise DependencyUnavailableError(f"{store}: запобіжник відкрито після недавнього збою")
+        try:
+            call()
+        except Exception:
+            if store not in self._open_until or time.monotonic() >= self._open_until[store]:
+                log.warning("%s недоступний: проєкції %.0f с ідуть лише через outbox", store, self.BREAKER_SECONDS)
+            self._open_until[store] = time.monotonic() + self.BREAKER_SECONDS
+            raise
+        if self._open_until.pop(store, None) is not None:
+            log.info("%s знову доступний: проєкції знову виконуються одразу", store)
+
     def remove(self, entity_type: str, entity_id: UUID, entry_id: UUID | None = None) -> bool:
         ok = True
         try:
-            self._remove(entity_type, entity_id)
+            self._remove(entity_type, entity_id, strict=False)
         except Exception as error:  # noqa: BLE001
             ok = False
-            log.warning("Видалення %s %s з моделей читання відкладено: %s", entity_type, entity_id, error)
+            (log.debug if isinstance(error, DependencyUnavailableError) else log.warning)(
+                "Видалення %s %s з моделей читання відкладено: %s", entity_type, entity_id, error)
         if ok and entry_id:
             self._ack(entry_id)
         self.invalidate_search_cache()
         return ok
 
-    def _remove(self, entity_type: str, entity_id: UUID) -> None:
+    def _remove(self, entity_type: str, entity_id: UUID, strict: bool = True) -> None:
         if self._search_index and entity_type in ("designer", "collection"):
-            self._search_index.delete_from_index(entity_type, entity_id)
+            self._guarded("elasticsearch", strict,
+                          lambda: self._search_index.delete_from_index(entity_type, entity_id))
         if self._graph:
-            self._graph.delete_node(entity_type, entity_id)
+            self._guarded("neo4j", strict, lambda: self._graph.delete_node(entity_type, entity_id))
 
     def _ack(self, entry_id: UUID) -> None:
         try:
@@ -223,16 +252,21 @@ class ReadModelProjector:
     def start_recovery(self, interval_seconds: float = 2.0) -> threading.Thread:
         """Фонова задача: доки є відкладені проєкції, повторює їх кожні interval_seconds."""
         def loop():
-            while True:
+            while not self._stopped.is_set():
                 try:
-                    while self.replay() == 100:
+                    while self.replay() == 100 and not self._stopped.is_set():
                         pass
                 except Exception as error:  # noqa: BLE001 — MongoDB недоступна: наступна спроба
-                    log.warning("Черга проєкцій недоступна: %s", error)
-                time.sleep(interval_seconds)
+                    if not self._stopped.is_set():   # під час зупинки процесу клієнт уже закрито
+                        log.warning("Черга проєкцій недоступна: %s", error)
+                self._stopped.wait(interval_seconds)
         thread = threading.Thread(target=loop, name="outbox-recovery", daemon=True)
         thread.start()
         return thread
+
+    def stop(self) -> None:
+        """Зупинка процесу: фонове відновлення завершується до закриття клієнтів БД."""
+        self._stopped.set()
 
     def invalidate_search_cache(self) -> None:
         if self._cache:
@@ -841,6 +875,7 @@ class MonitoringService:
         self._history: deque[RateSampleDto] = deque(maxlen=self.HISTORY_SIZE)
         self._sampler: threading.Thread | None = None
         self._snapshot: tuple | None = None   # останні виміряні значення (counts, ms, лічильники)
+        self._stopped = threading.Event()
 
     def get_rates(self) -> WorkerRatesDto:
         return WorkerRatesDto(**{w: self._control.get_rate(w) or 0.0 for w in self.WORKERS})
@@ -860,16 +895,21 @@ class MonitoringService:
         воркерів. Історія швидкостей є одразу, а скільки б вкладок не було відкрито,
         до БД іде один запит кількості за секунду."""
         def loop():
-            while True:
+            while not self._stopped.is_set():
                 try:
                     self._sample()
                 except Exception as error:  # noqa: BLE001 — БД недоступна: пробуємо наступної секунди
-                    log.warning("Статистику не оновлено: %s", error)
-                time.sleep(interval_seconds)
+                    if not self._stopped.is_set():
+                        log.warning("Статистику не оновлено: %s", error)
+                self._stopped.wait(interval_seconds)
         thread = threading.Thread(target=loop, name="monitor-sampler", daemon=True)
         thread.start()
         self._sampler = thread
         return thread
+
+    def stop(self) -> None:
+        """Зупинка процесу: фоновий вимір завершується до закриття клієнтів БД."""
+        self._stopped.set()
 
     def _sample(self) -> tuple:
         started = time.perf_counter()
@@ -944,3 +984,114 @@ class MonitoringService:
             self._control.add_counters(worker, counters)
         if latencies_ms:
             self._control.add_latencies(worker, latencies_ms)
+
+
+# ---------- Журнал подій ----------
+class LogService:
+    """Пошук по спільному журналу всіх процесів і керування рівнями логерів.
+
+    Рівні, задані тут, зберігаються в Redis; кожен процес перечитує їх раз на 2 с і застосовує
+    до своїх логерів (LogLevelWatcher), тож зміна діє без перезапуску на всіх вузлах.
+    Пошук іде від нових записів до старих частинами по SCAN_CHUNK і зупиняється, щойно
+    знайдено limit збігів, — так пошук рідкісної помилки не тягне весь журнал за раз.
+    """
+    LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+    LOGGERS = ("fashion", "fashion.db", "fashion.db.mongo", "fashion.db.elasticsearch", "fashion.db.neo4j",
+               "fashion.db.redis", "fashion.web", "fashion.services", "fashion.generator", "fashion.reader",
+               "fashion.migrations", "fashion.main", "uvicorn.access", "uvicorn.error")
+    SCAN_CHUNK = 2000
+    MAX_LIMIT = 1000
+    ALIVE_SECONDS = 15
+
+    def __init__(self, store: LogStoreRepository, defaults: dict[str, str] | None = None):
+        self._store = store
+        self._defaults = defaults or {}
+
+    def search(self, query: LogQueryDto) -> LogSearchResultDto:
+        started = time.perf_counter()
+        match = self._matcher(query)
+        limit = max(1, min(query.limit, self.MAX_LIMIT))
+        since_ms = int((time.time() - query.since_seconds) * 1000) if query.since_seconds else None
+        found: list[LogEntryDto] = []
+        scanned = 0
+        exhausted = False
+        if query.after_id:
+            # живе оновлення: усе нове після after_id (від старих до нових), відповідь — від нових
+            cursor = query.after_id
+            while True:
+                chunk = self._store.read(newer_than=cursor, count=self.SCAN_CHUNK, newest_first=False)
+                scanned += len(chunk)
+                found.extend(e for e in chunk if match(e))
+                if len(chunk) < self.SCAN_CHUNK:
+                    break
+                cursor = chunk[-1].id
+            found = found[-limit:][::-1]
+            exhausted = True
+        else:
+            cursor = query.before_id
+            while len(found) < limit:
+                chunk = self._store.read(older_than=cursor, since_ms=since_ms, count=self.SCAN_CHUNK)
+                scanned += len(chunk)
+                found.extend(e for e in chunk if match(e))
+                if len(chunk) < self.SCAN_CHUNK:
+                    exhausted = True
+                    break
+                cursor = chunk[-1].id
+            found = found[:limit]
+        last_id = self._store.last_id()
+        return LogSearchResultDto(entries=found, scanned=scanned, exhausted=exhausted,
+                                  last_id=last_id, took_ms=round((time.perf_counter() - started) * 1000, 1))
+
+    def _matcher(self, query: LogQueryDto):
+        levels = {lvl.upper() for lvl in query.levels}
+        if "ERROR" in levels:
+            levels.add("CRITICAL")
+        services = set(query.services)
+        logger = query.logger.strip()
+        text = query.text.strip()
+        if text and query.regex:
+            try:
+                pattern = re.compile(text, re.IGNORECASE)
+            except re.error as error:
+                raise ValueError(f"Неправильний регулярний вираз: {error}") from None
+            contains = lambda s: pattern.search(s) is not None  # noqa: E731
+        else:
+            needle = text.casefold()
+            contains = lambda s: needle in s.casefold()  # noqa: E731
+
+        def match(entry: LogEntryDto) -> bool:
+            if levels and entry.level not in levels:
+                return False
+            if services and entry.service not in services:
+                return False
+            if logger and not (entry.logger == logger or entry.logger.startswith(logger + ".")):
+                return False
+            return not text or contains(entry.message) or contains(entry.logger)
+        return match
+
+    def settings(self) -> LogSettingsDto:
+        now = time.time()
+        services = [LogServiceDto(name, round(seen, 3), now - seen < self.ALIVE_SECONDS)
+                    for name, seen in sorted(self._store.services().items())]
+        return LogSettingsDto(loggers=list(self.LOGGERS), defaults=dict(self._defaults),
+                              overrides=sorted(self._store.levels(), key=lambda o: (o.logger, o.service)),
+                              services=services, stream_length=self._store.length(),
+                              stream_capacity=self._store.capacity())
+
+    def set_level(self, level: LogLevelDto) -> LogSettingsDto:
+        name = level.level.upper()
+        if name not in self.LEVELS:
+            raise ValueError(f"Рівень має бути одним із {', '.join(self.LEVELS)}")
+        if not re.fullmatch(r"[A-Za-z0-9_.]+", level.logger or ""):
+            raise ValueError("Ім'я логера: латиниця, цифри, крапки (наприклад fashion.db.mongo)")
+        if not re.fullmatch(r"\*|[A-Za-z0-9_.-]+", level.service or ""):
+            raise ValueError("Процес: «*» (усі) або ім'я процесу, наприклад web-2")
+        self._store.set_level(LogLevelDto(level.logger, name, level.service))
+        log.info("Рівень логера %s у %s змінено на %s", level.logger,
+                    "усіх процесах" if level.service == "*" else f"процесі {level.service}", name)
+        return self.settings()
+
+    def reset_level(self, logger: str, service: str = "*") -> LogSettingsDto:
+        self._store.clear_level(logger, service)
+        log.info("Рівень логера %s (%s) повернуто до значення з конфігурації", logger, service)
+        return self.settings()

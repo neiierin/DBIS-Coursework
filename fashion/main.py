@@ -32,7 +32,7 @@ from pymongo.database import Database
 
 from fashion.adapters.inbound import (
     AnalyticsController, BrandController, ClusterController, CollectionController, DataGenerator,
-    DesignerController, MonitorController, RecommendationController, SearchController,
+    DesignerController, LogController, MonitorController, RecommendationController, SearchController,
     ShadowReader,
 )
 from fashion.adapters.migrations import MigrationContext, MigrationRunner, is_sharded_cluster
@@ -42,22 +42,24 @@ from fashion.adapters.outbound import (
     MongoGarmentRepository, MongoProjectionOutboxRepository, MongoShardQueryRepository,
     MongoStorageStatsRepository, MongoUnitOfWork, Neo4jClusterStatusRepository,
     Neo4jRecommendationRepository, Neo4jRelationRepository, RedisCacheRepository,
-    RedisClusterStatusRepository, RedisSearchLogRepository, RedisWorkerControlRepository,
+    RedisClusterStatusRepository, RedisLogStoreRepository, RedisSearchLogRepository,
+    RedisWorkerControlRepository,
     connect_orm, elasticsearch_client, init_neo4j_schema, mongo_client, redis_client, redis_sentinel,
 )
 from fashion.application.dto import BrandCreateDto, CollectionFilterDto, DesignerCreateDto
 from fashion.application.errors import IntegrityViolationError, NotFoundError
 from fashion.application.facades import (
-    AnalyticsFacade, BrandFacade, ClusterFacade, CollectionFacade, DesignerFacade, GenerationFacade,
+    AnalyticsFacade, BrandFacade, ClusterFacade, CollectionFacade, DesignerFacade, GenerationFacade, LogFacade,
     MonitoringFacade, RecommendationFacade, SearchFacade,
 )
 from fashion.application.services import (
     BrandInformationService, BrandRecommendationService, ClusterStatusService, CollaborationService,
     CollectionInformationService, DataGenerationService, DesignerInformationService,
-    FullTextSearchService, GarmentInformationService, MonitoringService, ReadModelProjector,
+    FullTextSearchService, GarmentInformationService, LogService, MonitoringService, ReadModelProjector,
     SearchCacheService, SearchStatisticsService, ShardMapReduceService,
 )
-from fashion.logging_setup import setup_logging
+from fashion.adapters import log_stream
+from fashion.logging_setup import configured_levels, setup_logging
 
 log = logging.getLogger("fashion.main")
 
@@ -132,9 +134,15 @@ class Application:
     recommendation_controller: RecommendationController
     monitor_controller: MonitorController | None
     cluster_controller: ClusterController | None
+    log_store: RedisLogStoreRepository | None = None
+    log_controller: LogController | None = None
     closers: list = field(default_factory=list)
 
     def close(self) -> None:
+        # спершу фонові потоки, потім клієнти БД: інакше потоки ловлять «MongoClient after close»
+        self.projector.stop()
+        if self.monitoring:
+            self.monitoring.stop()
         for close in self.closers:
             try:
                 close()
@@ -181,6 +189,7 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
     cache = RedisCacheRepository(redis) if redis else None
     search_log = RedisSearchLogRepository(redis) if redis else None
     worker_control = RedisWorkerControlRepository(redis) if redis else None
+    log_store = RedisLogStoreRepository(redis) if redis else None
     cluster_sources = []
     if sharded:
         mongos_hosts = [h.strip() for h in settings.mongo_uri.split("://", 1)[1].split("/", 1)[0].split(",")]
@@ -224,6 +233,7 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
     monitoring = (MonitoringService(worker_control, storage_stats, search_statistics, projector)
                   if worker_control else None)
     cluster = ClusterStatusService(cluster_sources, projector)
+    logs = LogService(log_store, configured_levels(LogService.LOGGERS)) if log_store else None
 
     # 5) фасади
     designer_facade = DesignerFacade(designers, collaboration)
@@ -259,6 +269,8 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
         recommendation_controller=RecommendationController(recommendation_facade),
         monitor_controller=MonitorController(monitoring_facade) if monitoring_facade else None,
         cluster_controller=ClusterController(ClusterFacade(cluster)),
+        log_store=log_store,
+        log_controller=LogController(LogFacade(logs)) if logs else None,
         closers=closers,
     )
 
@@ -403,6 +415,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     app = build_application(settings, migrate=False if args.command == "migrate" else None)
+    journal = None
+    if app.log_store is not None:   # логи процесу -> спільний журнал (сторінка «Логи»)
+        journal = log_stream.install(app.log_store, args.command, configured_levels(LogService.LOGGERS))
     log.info("Шардований кластер: %s, транзакції: %s", "так" if app.sharded else "ні (окремий mongod)",
              "так" if app.unit_of_work.transactional else "ні")
     try:
@@ -451,11 +466,13 @@ def main(argv: list[str] | None = None) -> int:
                 designers=app.designer_controller, brands=app.brand_controller,
                 collections=app.collection_controller, search=app.search_controller,
                 analytics=app.analytics_controller, recommendations=app.recommendation_controller,
-                monitor=app.monitor_controller, cluster=app.cluster_controller))
+                monitor=app.monitor_controller, cluster=app.cluster_controller, logs=app.log_controller))
             uvicorn.run(web, host=args.host, port=args.port, log_config=None)
     except KeyboardInterrupt:
         log.info("Зупинено користувачем")
     finally:
+        if journal is not None:
+            journal.close()   # дописати буфер у журнал до закриття з'єднання з Redis
         app.close()
     return 0
 

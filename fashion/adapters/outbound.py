@@ -33,7 +33,7 @@ from redis.sentinel import Sentinel
 from fashion.adapters import orm
 from fashion.application.dto import (
     BrandSimilarityDto, ClusterComponentDto, CollaborationDto, CollectionFilterDto,
-    OutboxEntryDto, ReplicaMemberDto, SearchHitDto, SearchLogEntryDto, SearchRequestDto,
+    LogEntryDto, LogLevelDto, OutboxEntryDto, ReplicaMemberDto, SearchHitDto, SearchLogEntryDto, SearchRequestDto,
     SearchResultDto, ShardDistributionDto, ShardMapResultDto,
 )
 from fashion.application.errors import (
@@ -42,7 +42,7 @@ from fashion.application.errors import (
 )
 from fashion.application.ports_out import (
     BrandRepository, CacheRepository, ClusterStatusRepository, CollectionRepository,
-    DesignerRepository, GarmentRepository, ProjectionOutboxRepository,
+    DesignerRepository, GarmentRepository, LogStoreRepository, ProjectionOutboxRepository,
     RecommendationGraphRepository, RelationGraphRepository, SearchIndexRepository,
     SearchLogRepository, ShardQueryRepository, StorageStatsRepository, UnitOfWork,
     WorkerControlRepository,
@@ -79,6 +79,8 @@ class MongoCommandLogger(monitoring.CommandListener):
         self._targets: dict[int, str] = {}   # request_id -> база.колекція (є лише в started)
 
     def started(self, event):
+        if not self._log.isEnabledFor(logging.DEBUG):
+            return
         target = event.command.get(event.command_name)
         self._targets[event.request_id] = (f"{event.database_name}.{target}" if isinstance(target, str)
                                            else event.database_name)
@@ -97,7 +99,9 @@ class MongoCommandLogger(monitoring.CommandListener):
 
 
 def _listeners() -> list:
-    return [MongoCommandLogger()] if logging.getLogger("fashion.db.mongo").isEnabledFor(logging.DEBUG) else []
+    # Слухач підключено завжди: рівень DEBUG можна ввімкнути зі сторінки «Логи» без перезапуску,
+    # а невдалі команди (WARNING) потрібні і на рівні INFO. Вимкнений DEBUG коштує одну перевірку рівня.
+    return [MongoCommandLogger()]
 
 
 def mongo_client(uri: str, **options) -> MongoClient:
@@ -427,7 +431,14 @@ class MongoProjectionOutboxRepository(ProjectionOutboxRepository):
         self._collection.delete_one({"_id": entry_id})
 
     def size(self) -> int:
-        return self._collection.estimated_document_count()
+        # Точний підрахунок, а не estimated_document_count(): швидкий лічильник береться з метаданих
+        # колекції і після аварійних зупинок вузлів (docker stop -t 2) розходиться з реальністю —
+        # сторінка «Кластер» показувала сотні «змін у черзі» при порожній колекції. Черга зазвичай
+        # мала; якщо вона виросла під час тривалої відмови, підрахунок обмежено 1 с.
+        try:
+            return self._collection.count_documents({}, maxTimeMS=1_000)
+        except PyMongoError:
+            return self._collection.estimated_document_count()
 
 
 class MongoShardQueryRepository(ShardQueryRepository):
@@ -916,7 +927,9 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
 class ElasticsearchClusterStatusRepository(ClusterStatusRepository):
     """Вузли кластера ES і скільки первинних шардів / реплік індексу на кожному."""
     def __init__(self, client: Elasticsearch, expected_nodes: list[str]):
-        self._es = client.options(request_timeout=3, max_retries=0)
+        # Повтори — на інших вузлах: клієнт ходить по вузлах по колу, і без повторів кожен
+        # запит, що потрапив на вимкнений вузол, показував увесь кластер «недоступним»
+        self._es = client.options(request_timeout=3, max_retries=max(1, len(expected_nodes) - 1))
         self._expected = expected_nodes
 
     def status(self) -> list[ClusterComponentDto]:
@@ -1105,3 +1118,70 @@ class RedisClusterStatusRepository(ClusterStatusRepository):
                   f"(кворум failover — 2)")
         return [ClusterComponentDto("redis", "redis", "ok" if healthy else "degraded", detail,
                                     members + sentinels)]
+
+
+class RedisLogStoreRepository(LogStoreRepository):
+    """Журнал подій — Redis Stream logs:stream (останні CAPACITY записів, старіші витісняються);
+    id запису = час надходження в мс (з ним ≤ 0,5 с різниці з часом події), тож пошук за період —
+    це діапазон id без окремого індексу.
+    control:log-levels — рівні з інтерфейсу («<процес>|<логер>» -> рівень);
+    logs:services — час останнього сигналу кожного процесу.
+
+    Методи не логують через fashion.db.redis: інакше запис журналу породжував би новий запис."""
+    STREAM = "logs:stream"
+    LEVELS = "control:log-levels"
+    SERVICES = "logs:services"
+    CAPACITY = 50_000
+
+    def __init__(self, client: redis.Redis):
+        self._redis = client
+
+    def append(self, service: str, records: list[dict]) -> None:
+        pipeline = self._redis.pipeline(transaction=False)
+        for r in records:
+            pipeline.xadd(self.STREAM, {"t": r["at"], "l": r["level"], "s": service, "n": r["logger"],
+                                        "m": r["message"]},
+                          maxlen=self.CAPACITY, approximate=True)
+        pipeline.hset(self.SERVICES, service, time.time())
+        pipeline.execute()
+
+    @staticmethod
+    def _entry(raw_id: str, f: dict) -> LogEntryDto:
+        return LogEntryDto(id=raw_id, at=float(f.get("t", 0)), level=f.get("l", "INFO"),
+                           service=f.get("s", "?"), logger=f.get("n", ""), message=f.get("m", ""))
+
+    def read(self, newer_than: str | None = None, older_than: str | None = None,
+             since_ms: int | None = None, count: int = 1000, newest_first: bool = True) -> list[LogEntryDto]:
+        if newest_first:
+            rows = self._redis.xrevrange(self.STREAM, max=f"({older_than}" if older_than else "+",
+                                         min=str(since_ms) if since_ms else "-", count=count)
+        else:
+            rows = self._redis.xrange(self.STREAM, min=f"({newer_than}" if newer_than else "-",
+                                      max="+", count=count)
+        return [self._entry(i, f) for i, f in rows]
+
+    def last_id(self) -> str | None:
+        rows = self._redis.xrevrange(self.STREAM, count=1)
+        return rows[0][0] if rows else None
+
+    def length(self) -> int:
+        return int(self._redis.xlen(self.STREAM))
+
+    def capacity(self) -> int:
+        return self.CAPACITY
+
+    def levels(self) -> list[LogLevelDto]:
+        result = []
+        for key, level in self._redis.hgetall(self.LEVELS).items():
+            service, _, logger = key.partition("|")
+            result.append(LogLevelDto(logger=logger, level=level, service=service))
+        return result
+
+    def set_level(self, level: LogLevelDto) -> None:
+        self._redis.hset(self.LEVELS, f"{level.service}|{level.logger}", level.level)
+
+    def clear_level(self, logger: str, service: str = "*") -> None:
+        self._redis.hdel(self.LEVELS, f"{service}|{logger}")
+
+    def services(self) -> dict[str, float]:
+        return {k: float(v) for k, v in self._redis.hgetall(self.SERVICES).items()}

@@ -5,8 +5,8 @@ from uuid import UUID
 
 from fashion.domain.models import Brand, Collection, Designer, Garment
 from fashion.application.dto import (
-    BrandSimilarityDto, ClusterComponentDto, CollectionFilterDto, CollaborationDto,
-    OutboxEntryDto, SearchLogEntryDto, SearchRequestDto, SearchResultDto, ShardDistributionDto,
+    BrandSimilarityDto, ClusterComponentDto, CollectionFilterDto, CollaborationDto, LogEntryDto,
+    LogLevelDto, OutboxEntryDto, SearchLogEntryDto, SearchRequestDto, SearchResultDto, ShardDistributionDto,
     ShardMapResultDto,
 )
 
@@ -211,3 +211,30 @@ class WorkerControlRepository(ABC):
     def add_latencies(self, worker: str, values_ms: list[float]) -> None: ...
     @abstractmethod
     def latencies(self, worker: str) -> list[float]: ...
+
+
+class LogStoreRepository(ABC):
+    """Спільний журнал подій усіх процесів (вебвузли, генератор, читач) і рівні логерів,
+    задані з інтерфейсу. Кожен процес пише сюди свої записи і раз на кілька секунд читає рівні."""
+    @abstractmethod
+    def append(self, service: str, records: list[dict]) -> None:
+        """records: {at, level, logger, message}; заодно — сигнал «процес живий»."""
+    @abstractmethod
+    def read(self, newer_than: str | None = None, older_than: str | None = None,
+             since_ms: int | None = None, count: int = 1000,
+             newest_first: bool = True) -> list[LogEntryDto]: ...
+    @abstractmethod
+    def last_id(self) -> str | None: ...
+    @abstractmethod
+    def length(self) -> int: ...
+    @abstractmethod
+    def capacity(self) -> int: ...
+    @abstractmethod
+    def levels(self) -> list[LogLevelDto]: ...
+    @abstractmethod
+    def set_level(self, level: LogLevelDto) -> None: ...
+    @abstractmethod
+    def clear_level(self, logger: str, service: str = "*") -> None: ...
+    @abstractmethod
+    def services(self) -> dict[str, float]:
+        """процес -> час останнього сигналу."""

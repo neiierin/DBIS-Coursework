@@ -11,7 +11,7 @@ from fashion.application.dto import *  # noqa: F401,F403
 from fashion.application.errors import NotFoundError, ValidationFailedError
 from fashion.application.ports_in import (
     AnalyticsUseCase, BrandUseCase, ClusterUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
-    MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
+    LogUseCase, MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
 from fashion.domain.models import SEASON_LABELS, SEASONS
 
@@ -145,6 +145,23 @@ class ClusterController:
 
     def status(self) -> ClusterStatusDto:                                   # GET /api/cluster
         return self._facade.cluster_status()
+
+
+class LogController:
+    def __init__(self, facade: LogUseCase):
+        self._facade = facade
+
+    def search(self, query: LogQueryDto) -> LogSearchResultDto:            # GET /api/logs
+        return self._facade.search_logs(query)
+
+    def settings(self) -> LogSettingsDto:                                   # GET /api/logs/settings
+        return self._facade.log_settings()
+
+    def set_level(self, level: LogLevelDto) -> LogSettingsDto:              # PUT /api/logs/levels
+        return self._facade.set_log_level(level)
+
+    def reset_level(self, logger: str, service: str = "*") -> LogSettingsDto:  # DELETE /api/logs/levels
+        return self._facade.reset_log_level(logger, service)
 
 
 #Генератор даних
@@ -335,8 +352,11 @@ class DataGenerator:
                 attempt += 1
                 if attempt == 1:
                     self._unreported["failed"] += batch.size()
-                log.error("Пакет із %d записів не записано (спроба %d): %s. Повтор через %.1f с",
-                          batch.size(), attempt, error, delay)
+                # Перші спроби — WARNING: вибори первинного вузла (≈10 с) — штатна ситуація, пакет
+                # буде дописано. ERROR — коли повтори тривають довше (≈15 с+): це вже справжня відмова
+                log.log(logging.ERROR if attempt > 4 else logging.WARNING,
+                        "Пакет із %d записів не записано (спроба %d): %s. Повтор через %.1f с",
+                        batch.size(), attempt, error, delay)
                 self._report()
                 if stop.wait(delay):
                     log.warning("Зупинка під час повтору: пакет із %d записів не записано", batch.size())

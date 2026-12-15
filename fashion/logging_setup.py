@@ -4,7 +4,9 @@
     LOG_CONFIG=fashion/config/logging.debug.json  DEBUG: кожен запит до БД, вузол і час відповіді
     LOG_LEVEL=ERROR|WARNING|INFO|DEBUG            швидко перевизначити рівень логерів fashion.*
 
-Логи йдуть у stdout (docker logs) і у файл LOG_DIR/<команда>.log (у Docker змонтовано в ./logs).
+Логи йдуть у stdout (docker logs), у файл LOG_DIR/<команда>.log (у Docker змонтовано в ./logs)
+і, якщо є Redis, у спільний журнал усіх процесів (fashion/adapters/log_stream.py): його показує
+сторінка «Логи» вебінтерфейсу, там же рівні змінюються без перезапуску.
 """
 import json
 import logging
@@ -39,3 +41,13 @@ def setup_logging(log_dir: Path, file_name: str = "app.log") -> Path:
     logging.config.dictConfig(config)
     logging.getLogger("fashion.logging").debug("Конфігурація логів: %s", config_path)
     return log_file
+
+
+def configured_levels(names) -> dict[str, str]:
+    """Рівні логерів після dictConfig — «рівні за замовчуванням», до яких повертає кнопка «скинути»."""
+    result = {}
+    for name in names:
+        level = logging.getLogger(name).level
+        if level:
+            result[name] = logging.getLevelName(level)
+    return result

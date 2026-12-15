@@ -4,12 +4,12 @@ from uuid import UUID
 from fashion.application.dto import *  # noqa: F401,F403
 from fashion.application.ports_in import (
     AnalyticsUseCase, ClusterUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
-    MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
+    LogUseCase, MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
 from fashion.application.services import (
     BrandInformationService, BrandRecommendationService, ClusterStatusService, CollaborationService,
     CollectionInformationService, DataGenerationService, DesignerInformationService,
-    FullTextSearchService, GarmentInformationService, MonitoringService, SearchCacheService,
+    FullTextSearchService, GarmentInformationService, LogService, MonitoringService, SearchCacheService,
     SearchStatisticsService, ShardMapReduceService,
 )
 
@@ -215,3 +215,20 @@ class ClusterFacade(ClusterUseCase):
 
     def cluster_status(self) -> ClusterStatusDto:
         return self._cluster.status()
+
+
+class LogFacade(LogUseCase):
+    def __init__(self, logs: LogService):
+        self._logs = logs
+
+    def search_logs(self, query: LogQueryDto) -> LogSearchResultDto:
+        return self._logs.search(query)
+
+    def log_settings(self) -> LogSettingsDto:
+        return self._logs.settings()
+
+    def set_log_level(self, level: LogLevelDto) -> LogSettingsDto:
+        return self._logs.set_level(level)
+
+    def reset_log_level(self, logger: str, service: str = "*") -> LogSettingsDto:
+        return self._logs.reset_level(logger, service)

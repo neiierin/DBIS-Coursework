@@ -333,3 +333,63 @@ class ClusterStatusDto:
     outbox_pending: int
     served_by: str                # який вебвузол відповів (за балансувальником)
     took_ms: float
+
+
+#Журнал подій (логи всіх процесів у реальному часі)
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+@dataclass
+class LogEntryDto:
+    id: str                       # id запису в Redis Stream («<мс>-<n>»): за ним дочитуються нові
+    at: float                     # час події, Unix-секунди
+    level: str                    # DEBUG | INFO | WARNING | ERROR | CRITICAL
+    service: str                  # процес-джерело: web, web-2, generator, reader, ...
+    logger: str                   # fashion.db.mongo, fashion.web, ...
+    message: str                  # текст разом із трасою винятку, якщо вона є
+
+
+@dataclass
+class LogQueryDto:
+    text: str = ""                # підрядок (без урахування регістру) або регулярний вираз
+    regex: bool = False
+    levels: list[str] = field(default_factory=list)     # порожньо — усі рівні
+    services: list[str] = field(default_factory=list)   # порожньо — усі процеси
+    logger: str = ""              # префікс імені логера: «fashion.db» знайде і fashion.db.mongo
+    since_seconds: float | None = None   # лише за останні N секунд
+    after_id: str | None = None   # нові записи після цього id (живе оновлення)
+    before_id: str | None = None  # старіші за цей id (кнопка «ще»)
+    limit: int = 200
+
+
+@dataclass
+class LogSearchResultDto:
+    entries: list[LogEntryDto]    # від нових до старих
+    scanned: int                  # скільки записів переглянуто
+    exhausted: bool               # переглянуто весь журнал (старіших збігів немає)
+    last_id: str | None           # найновіший id журналу: з нього починати живе оновлення
+    took_ms: float
+
+
+@dataclass
+class LogLevelDto:
+    logger: str
+    level: str                    # DEBUG | INFO | WARNING | ERROR
+    service: str = "*"            # «*» — у всіх процесах, інакше лише в одному
+
+
+@dataclass
+class LogServiceDto:
+    service: str
+    last_seen: float              # останній сигнал процесу (раз на кілька секунд)
+    alive: bool
+
+
+@dataclass
+class LogSettingsDto:
+    loggers: list[str]            # логери, якими можна керувати
+    defaults: dict[str, str]      # рівні з файлу конфігурації (LOG_CONFIG)
+    overrides: list[LogLevelDto]  # рівні, задані з інтерфейсу (діють на всі процеси одразу)
+    services: list[LogServiceDto]
+    stream_length: int            # записів у журналі зараз
+    stream_capacity: int          # скільки останніх записів зберігається

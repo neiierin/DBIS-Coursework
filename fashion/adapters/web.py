@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import socket
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -21,10 +22,10 @@ from redis import RedisError
 
 from fashion.adapters.inbound import (
     AnalyticsController, BrandController, ClusterController, CollectionController,
-    DesignerController, MonitorController, RecommendationController, SearchController,
+    DesignerController, LogController, MonitorController, RecommendationController, SearchController,
 )
 from fashion.application.dto import (
-    BrandCreateDto, CollectionCreateDto, DesignerCreateDto, GarmentCreateDto,
+    BrandCreateDto, CollectionCreateDto, DesignerCreateDto, GarmentCreateDto, LogLevelDto, LogQueryDto,
 )
 from fashion.application.errors import (
     ConcurrentModificationError, DependencyUnavailableError, IntegrityViolationError, NotFoundError,
@@ -36,6 +37,7 @@ STATIC_DIR = Path(__file__).parent / "web_static"
 log = logging.getLogger("fashion.web")
 
 DOCUMENT_VALIDATION_FAILURE = 121
+SLOW_REQUEST_MS = 2000   # повільніші запити — попередження в журналі
 # HostUnreachable, HostNotFound, ShutdownInProgress, NetworkTimeout, NotWritablePrimary,
 # FailedToSatisfyReadPreference, PrimarySteppedDown, NotPrimaryNoSecondaryOk, ...
 MONGO_UNAVAILABLE_CODES = {6, 7, 89, 91, 133, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436}
@@ -51,6 +53,7 @@ class Controllers:
     recommendations: RecommendationController
     monitor: MonitorController | None
     cluster: ClusterController | None = None
+    logs: LogController | None = None
 
 
 def _version(if_match: str | None) -> int | None:
@@ -72,14 +75,33 @@ class RatesRequest(BaseModel):
     reader: float | None = None
 
 
+class LogLevelBody(BaseModel):
+    logger: str
+    level: str
+    service: str = "*"
+
+
 def create_app(c: Controllers) -> FastAPI:
     app = FastAPI(title="Fashion DBIS", description="Модні бренди та дизайнери: колекції, моделі одягу")
     served_by = os.getenv("HOSTNAME") or socket.gethostname()
 
     @app.middleware("http")
     async def served_by_header(request: Request, call_next):
+        started = time.perf_counter()
         response = await call_next(request)
         response.headers["X-Served-By"] = served_by   # який вебвузол відповів (за балансувальником)
+        path = request.url.path
+        if path.startswith("/api/") and not path.startswith("/api/logs"):   # опитування журналу не логуємо
+            ms = (time.perf_counter() - started) * 1000
+            line = ("%s %s -> %d за %.0f мс", request.method, path, response.status_code, ms)
+            if response.status_code >= 500:
+                log.error(*line)
+            elif ms > SLOW_REQUEST_MS:
+                log.warning(line[0] + " (повільно)", *line[1:])
+            elif response.status_code >= 400:
+                log.info(*line)
+            else:
+                log.debug(*line)
         return response
 
     @app.exception_handler(ConcurrentModificationError)
@@ -128,7 +150,8 @@ def create_app(c: Controllers) -> FastAPI:
     @app.get("/api/meta", response_model=None)
     def meta():
         return {"seasons": list(SEASON_LABELS), "season_labels": SEASON_LABELS,
-                "search_enabled": c.search is not None, "monitor_enabled": c.monitor is not None}
+                "search_enabled": c.search is not None, "monitor_enabled": c.monitor is not None,
+                "logs_enabled": c.logs is not None, "served_by": served_by}
 
     # Дизайнери
     @app.get("/api/designers", response_model=None)
@@ -273,6 +296,38 @@ def create_app(c: Controllers) -> FastAPI:
         if c.cluster is None:
             return JSONResponse(status_code=503, content={"detail": "Стан кластера недоступний"})
         return c.cluster.status()
+
+    # Журнал подій усіх процесів: пошук, живе оновлення (after=<id>), рівні логерів
+    def logs_or_503():
+        if c.logs is None:
+            return JSONResponse(status_code=503, content={"detail": "Журнал недоступний: Redis не підключено"})
+        return None
+
+    @app.get("/api/logs", response_model=None)
+    def search_logs(q: str = "", regex: bool = False, level: list[str] | None = Query(None),
+                    service: list[str] | None = Query(None), logger: str = "",
+                    since: float | None = Query(None, gt=0), after: str | None = None,
+                    before: str | None = None, limit: int = Query(200, ge=1, le=1000)):
+        if (unavailable_response := logs_or_503()) is not None:
+            return unavailable_response
+        for stream_id in (after, before):
+            if stream_id and not re.fullmatch(r"\d+-\d+", stream_id):
+                raise ValueError("after/before — id запису журналу виду 1734250000000-0")
+        return c.logs.search(LogQueryDto(text=q, regex=regex, levels=level or [], services=service or [],
+                                         logger=logger, since_seconds=since, after_id=after,
+                                         before_id=before, limit=limit))
+
+    @app.get("/api/logs/settings", response_model=None)
+    def log_settings():
+        return logs_or_503() or c.logs.settings()
+
+    @app.put("/api/logs/levels", response_model=None)
+    def set_log_level(body: LogLevelBody):
+        return logs_or_503() or c.logs.set_level(LogLevelDto(body.logger, body.level, body.service))
+
+    @app.delete("/api/logs/levels", response_model=None)
+    def reset_log_level(logger: str, service: str = "*"):
+        return logs_or_503() or c.logs.reset_level(logger, service)
 
     @app.exception_handler(ValueError)
     async def bad_value(_: Request, error: ValueError):

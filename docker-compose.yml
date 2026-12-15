@@ -398,6 +398,7 @@ services:
   generator:                      # швидкість 0..5000 записів/с задається з панелі керування
     <<: *app
     container_name: fashion-generator
+    hostname: generator
     command: ["python", "-m", "fashion.main", "generator"]
     labels: { fashion.node: node2 }
     restart: unless-stopped
@@ -409,6 +410,7 @@ services:
   reader:                         # фонове читання з вторинних вузлів, швидкість — з панелі керування
     <<: *app
     container_name: fashion-reader
+    hostname: reader
     command: ["python", "-m", "fashion.main", "reader"]
     labels: { fashion.node: node3 }
     restart: unless-stopped
@@ -416,6 +418,22 @@ services:
       <<: *app-env
       READER_RATE: "0"
       MONGO_READ_PREFERENCE: secondaryPreferred   # читання з реплік розвантажує первинні вузли
+
+  chaos:                          # пульт відмов для демонстрації (сторінка «Кластер»): вимкнути / ввімкнути сервер
+    <<: *app
+    container_name: fashion-chaos
+    hostname: chaos
+    command: ["python", "-m", "fashion.chaos"]
+    labels: { fashion.node: edge }
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-dbis-coursework}
+    volumes:
+      - ./logs:/app/logs
+      - /var/run/docker.sock:/var/run/docker.sock   # лише цьому контейнеру: зупинка й запуск контейнерів стенда
+    depends_on:
+      redis-sentinel-1: { condition: service_healthy }
 
   tools:
     <<: *app
