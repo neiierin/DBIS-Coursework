@@ -214,6 +214,17 @@ class WorkerControlRepository(ABC):
     def latencies(self, worker: str) -> list[float]: ...
 
 
+class MemoryProbe(ABC):
+    """Вільна оперативна пам'ять (МБ) і межі паузи запису: нижче pause_below_mb генератор
+    зупиняється, продовжує лише вище resume_above_mb (запас, щоб не смикатися біля межі)."""
+    pause_below_mb: float
+    resume_above_mb: float
+
+    @abstractmethod
+    def available_mb(self) -> float | None:
+        """None — платформа не повідомляє (тоді пауз немає)."""
+
+
 class LogStoreRepository(ABC):
     """Спільний журнал подій усіх процесів (вебвузли, генератор, читач) і рівні логерів,
     задані з інтерфейсу. Кожен процес пише сюди свої записи і раз на кілька секунд читає рівні."""

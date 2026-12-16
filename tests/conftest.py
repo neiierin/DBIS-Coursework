@@ -71,3 +71,23 @@ def batch_factory(app):
         for designer in batch.designers:
             app.designer_repository.delete(designer.id)
             app.projector.remove("designer", designer.id)
+
+
+@pytest.fixture()
+def search(app):
+    if app.search_facade is None:
+        pytest.skip("Elasticsearch не підключено")
+    return app.search_facade
+
+
+@pytest.fixture()
+def http(app):
+    from fastapi.testclient import TestClient
+
+    from fashion.adapters.web.routes import Controllers, create_app
+    web = create_app(Controllers(
+        designers=app.designer_controller, brands=app.brand_controller,
+        collections=app.collection_controller, search=app.search_controller,
+        analytics=app.analytics_controller, recommendations=app.recommendation_controller,
+        monitor=app.monitor_controller))
+    return TestClient(web)

@@ -119,8 +119,8 @@ def main(argv: list[str] | None = None) -> int:
             stop = _stop_event()
             if args.command == "generator":
                 app.projector.start_recovery()   # відкладені проєкції (outbox) — у фоні
-                DataGenerator(app.generation_facade, args.rate,
-                              workers=app.monitoring_facade).run(controlled=True, stop=stop)
+                DataGenerator(app.generation_facade, args.rate, workers=app.monitoring_facade,
+                              memory=app.memory).run(controlled=True, stop=stop)
             else:
                 ShadowReader(app.collection_facade, app.brand_facade, app.monitoring_facade,
                              threads=args.threads).run(stop=stop)

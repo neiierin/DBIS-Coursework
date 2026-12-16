@@ -151,7 +151,11 @@ function renderMonitor(d) {
     <div class="stat ${d.read_repeat_share <= 0.2 ? "ok" : "bad"}"><b>${fmt(d.read_repeat_share * 100, 1)}%</b>
       <span>повторних читань (межа 20%)</span></div>
     <div class="stat ${d.generator_failed ? "bad" : ""}"><b>${fmt(d.generator_failed)}</b>
-      <span>записів у пакетах, повторених після збою</span></div>`;
+      <span>записів у пакетах, повторених після збою</span></div>
+    ${d.memory_available_mb == null ? "" : `<div class="stat ${d.memory_available_mb < d.memory_pause_below_mb ? "bad" : "ok"}">
+      <b>${fmt(d.memory_available_mb / 1024, 1)} ГБ</b><span>вільної оперативної пам'яті</span>
+      <small>${d.memory_available_mb < d.memory_pause_below_mb ? "запис на паузі" : "запис іде"} · межа паузи
+        ${fmt(d.memory_pause_below_mb)} МБ · пауз: ${fmt(d.generator_memory_pauses)}</small></div>`}`;
 
   const write = document.getElementById("chart-write"), read = document.getElementById("chart-read");
   lineChart(write, d.history, "write_rate", "#85253c", d.rates.generator);

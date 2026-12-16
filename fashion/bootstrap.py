@@ -22,6 +22,7 @@ from fashion.adapters.storage.mongo_repositories import (
 from fashion.adapters.storage.neo4j_graph import (
     Neo4jClusterStatusRepository, Neo4jRecommendationRepository, Neo4jRelationRepository, init_neo4j_schema,
 )
+from fashion.adapters.system_memory import LinuxMemoryProbe
 from fashion.adapters.storage.redis_store import (
     RedisCacheRepository, RedisClusterStatusRepository, RedisLogStoreRepository, RedisSearchLogRepository,
     RedisWorkerControlRepository, redis_client, redis_sentinel,
@@ -87,6 +88,7 @@ class Application:
     recommendation_controller: RecommendationController
     monitor_controller: MonitorController | None
     cluster_controller: ClusterController | None
+    memory: LinuxMemoryProbe | None = None
     log_store: RedisLogStoreRepository | None = None
     log_controller: LogController | None = None
     closers: list = field(default_factory=list)
@@ -183,7 +185,8 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
     full_text = FullTextSearchService(search_index) if search_index else None
     search_cache = SearchCacheService(cache) if cache else None
     search_statistics = SearchStatisticsService(search_log)
-    monitoring = (MonitoringService(worker_control, storage_stats, search_statistics, projector)
+    memory = LinuxMemoryProbe(settings.memory_pause_mb)
+    monitoring = (MonitoringService(worker_control, storage_stats, search_statistics, projector, memory)
                   if worker_control else None)
     cluster = ClusterStatusService(cluster_sources, projector)
     logs = LogService(log_store, configured_levels(LogService.LOGGERS)) if log_store else None
@@ -222,7 +225,7 @@ def build_application(settings: Settings, migrate: bool | None = None) -> Applic
         recommendation_controller=RecommendationController(recommendation_facade),
         monitor_controller=MonitorController(monitoring_facade) if monitoring_facade else None,
         cluster_controller=ClusterController(ClusterFacade(cluster)),
-        log_store=log_store,
+        memory=memory, log_store=log_store,
         log_controller=LogController(LogFacade(logs)) if logs else None,
         closers=closers,
     )

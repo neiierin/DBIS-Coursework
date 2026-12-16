@@ -14,6 +14,7 @@ from fashion.adapters.workers.fake_data import (
 from fashion.application.dto import BrandDto, CollectionDto, DesignerDto, GarmentDto, GenerationBatchDto
 from fashion.application.errors import NotFoundError, ValidationFailedError
 from fashion.application.ports_in import GenerationUseCase, WorkerUseCase
+from fashion.application.ports_out import MemoryProbe
 from fashion.domain.models import SEASON_LABELS, SEASONS
 
 
@@ -52,6 +53,8 @@ class DataGenerator:
     з панелі керування (`generator`, через WorkerUseCase -> Redis), тож її можна міняти з UI
     від 10 до 5000 без перезапуску. Пакет, який не вдалося записати, повторюється до успіху:
     id призначаються тут, запис ідемпотентний, дані не губляться і не дублюються.
+    Коли вільної оперативної пам'яті менше за межу (MemoryProbe), запис стає на паузу
+    і продовжується, щойно пам'ять звільниться: краще повільніше, ніж падіння БД через OOM.
     """
     WEIGHTS = {"designer": 0.10, "brand": 0.05, "collection": 0.25, "garment": 0.60}
     TICK_SECONDS = 0.1
@@ -59,10 +62,14 @@ class DataGenerator:
     UNLIMITED_BATCH = 500
     CONTROL_POLL_SECONDS = 0.5
     REPORT_SECONDS = 1.0
+    MEMORY_POLL_SECONDS = 1.0
 
     def __init__(self, facade: GenerationUseCase, rate_per_second: float = 5.0,
-                 seed: int | None = None, workers: WorkerUseCase | None = None):
+                 seed: int | None = None, workers: WorkerUseCase | None = None,
+                 memory: MemoryProbe | None = None):
         self._facade = facade
+        self._memory = memory
+        self.memory_paused = False
         self._rate = rate_per_second
         self._workers = workers
         self._random = random.Random(seed)
@@ -100,6 +107,10 @@ class DataGenerator:
                 if controlled and rate <= 0:          # пауза
                     stop.wait(self.CONTROL_POLL_SECONDS)
                     continue
+                if self._memory_low():                # мало пам'яті — чекаємо, без сплеску потім
+                    stop.wait(self.MEMORY_POLL_SECONDS)
+                    window_start, produced = time.monotonic(), 0
+                    continue
                 if rate <= 0:                         # без обмеження
                     n = self.UNLIMITED_BATCH
                 else:
@@ -127,6 +138,23 @@ class DataGenerator:
             log.info("Генерацію завершено: %d записів за %.1f с (%s)", generated, elapsed,
                      dict(self.created))
         return generated
+
+    def _memory_low(self) -> bool:
+        if self._memory is None:
+            return False
+        free = self._memory.available_mb()
+        if free is None:
+            return False
+        if not self.memory_paused and free < self._memory.pause_below_mb:
+            self.memory_paused = True
+            self._unreported["memory_pauses"] += 1
+            log.warning("Мало оперативної пам'яті: вільно %.0f МБ (межа %.0f МБ) — запис призупинено",
+                        free, self._memory.pause_below_mb)
+            self._report()
+        elif self.memory_paused and free >= self._memory.resume_above_mb:
+            self.memory_paused = False
+            log.info("Пам'ять звільнилась: вільно %.0f МБ — запис продовжено", free)
+        return self.memory_paused
 
     def _current_rate(self, controlled: bool, fallback: float | None = None) -> float:
         if not controlled:

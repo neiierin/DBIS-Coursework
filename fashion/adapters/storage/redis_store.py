@@ -166,7 +166,7 @@ class RedisClusterStatusRepository(ClusterStatusRepository):
         master_host = host_name(master_host)
         members = [ReplicaMemberDto(f"{master_host}:{master_port}", node_of(master_host), "master", True)]
         members += [ReplicaMemberDto(f"{host_name(h)}:{p}", node_of(h), "replica", True) for h, p in replicas]
-        known = {"redis", "redis-replica"} - {m.host.split(":")[0] for m in members}
+        known = {"redis", "redis-replica", "redis-replica-2"} - {m.host.split(":")[0] for m in members}
         members += [ReplicaMemberDto(f"{h}:6379", node_of(h), "DOWN", False) for h in sorted(known)]
         healthy = all(m.healthy for m in members) and alive_sentinels == len(sentinels)
         detail = (f"master {master_host}, реплік {len(replicas)}, сентинелів {alive_sentinels} з {len(sentinels)} "

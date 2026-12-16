@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from bson import Int64, MinKey
 from pymongo import ASCENDING, DESCENDING, HASHED, IndexModel, MongoClient
 from pymongo.errors import CollectionInvalid, DuplicateKeyError, OperationFailure
 
@@ -103,10 +104,14 @@ MONGO_INDEXES: dict[str, list[IndexModel]] = {
 # collections — хешований _id: картка колекції (get_by_id) іде на один шард, дані рівномірні.
 # garments    — хешований collection_id: усі моделі колекції на одному шарді,
 #               тому find_by_collection_id не опитує всі шарди.
-# designers, brands — малі довідники, не шардуються (живуть на первинному шарді бази).
+# designers, brands — хешований _id: картка й оновлення йдуть на один шард, а список
+#               за стилем чи головним дизайнером опитує всі шарди (scatter-gather) — плата за
+#               рівномірність: жоден шард не тримає всі бренди сам.
 MONGO_SHARD_KEYS: dict[str, list[tuple[str, str]]] = {
     "collections": [("_id", HASHED)],
     "garments": [("collection_id", HASHED)],
+    "designers": [("_id", HASHED)],
+    "brands": [("_id", HASHED)],
 }
 
 
@@ -156,6 +161,31 @@ def init_mongo_sharding(client: MongoClient, db_name: str) -> bool:
             if not client.config.collections.find_one({"_id": namespace}):
                 raise  # паралельний процес не встиг — справжня помилка
     return True
+
+
+def spread_hashed_chunks(client: MongoClient, namespace: str, field: str = "_id") -> list[str]:
+    """Ділить простір хешів на рівні діапазони і віддає кожен своєму шарду.
+
+    Непорожню колекцію shardCollection лишає одним діапазоном на первинному шарді,
+    а балансувальник рушить дані лише після ~3 діапазонів різниці — для малих колекцій ніколи.
+    """
+    shards = [s["_id"] for s in client.config.shards.find().sort("_id", ASCENDING)]
+    step = 2 ** 64 // len(shards)
+    points = [Int64(-2 ** 63 + step * i) for i in range(1, len(shards))]
+    for point in points:
+        try:
+            client.admin.command("split", namespace, middle={field: point})
+        except OperationFailure:
+            pass  # точка поділу вже є
+    uuid = client.config.collections.find_one({"_id": namespace})["uuid"]
+    for chunk in list(client.config.chunks.find({"uuid": uuid})):
+        low = chunk["min"][field]
+        # Шард діапазону — за тим, у яку третину простору хешів потрапляє його початок
+        target = shards[sum(1 for p in points if not isinstance(low, MinKey) and low >= p)]
+        if chunk["shard"] != target:
+            client.admin.command("moveChunk", namespace, bounds=[chunk["min"], chunk["max"]],
+                                 to=target, _secondaryThrottle=True, writeConcern={"w": "majority"})
+    return shards
 
 
 #Контекст і самі міграції
@@ -266,6 +296,28 @@ def _m008_brand_style(ctx: MigrationContext) -> str:
     return "collections: поле brand_style, індекси style_year_id і style_season_year_id"
 
 
+def _m009_shard_reference_data(ctx: MigrationContext) -> str:
+    """designers і brands більше не лежать цілком на первинному шарді: хешований _id
+    і рівний поділ простору хешів між усіма шардами."""
+    if not is_sharded_cluster(ctx.client):
+        return "не mongos — пропущено"
+    init_mongo_sharding(ctx.client, ctx.db_name)
+    for name in ("designers", "brands"):
+        shards = spread_hashed_chunks(ctx.client, f"{ctx.db_name}.{name}")
+    return f"designers, brands: хешований _id, діапазони на {', '.join(shards)}"
+
+
+def _m010_search_lemmas(ctx: MigrationContext) -> str:
+    """Лематизація в Elasticsearch: аналізатор ukrainian змінює мапінг, тому індекси
+    переносяться в <аліас>_v3 з перемиканням аліаса."""
+    if ctx.search_index is None:
+        return "Elasticsearch не налаштовано — пропущено"
+    counts = ctx.search_index.upgrade_to_current()
+    if not counts:
+        return "індекси вже з лематизацією"
+    return "перенесено з лематизацією: " + ", ".join(f"{n} {c}" for n, c in counts.items())
+
+
 MIGRATIONS: list[Migration] = [
     Migration("001_initial_schema", "Колекції, $jsonSchema, індекси, ключі шардування", _m001_initial_schema),
     Migration("002_document_version", "Поле version для оптимістичного блокування", _m002_document_version),
@@ -276,6 +328,9 @@ MIGRATIONS: list[Migration] = [
     Migration("006_collection_order", "Колекції в межах року — за id", _m006_collection_order),
     Migration("007_critic_review", "Коментар критика до колекції", _m007_critic_review),
     Migration("008_brand_style", "Стиль бренду в колекції для швидкого фільтра", _m008_brand_style),
+    Migration("009_shard_reference_data", "Дизайнери й бренди розкладено по всіх шардах",
+              _m009_shard_reference_data),
+    Migration("010_search_lemmas", "Лематизація українських слів у повнотекстовому пошуку", _m010_search_lemmas),
 ]
 
 

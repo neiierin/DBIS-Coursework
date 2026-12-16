@@ -8,11 +8,19 @@ Mariia Pavliuk/Adelina Khytrenko/Kadina Diana
 | СУБД | Роль | Репліки |
 |---|---|---|
 | MongoDB 7 (2 mongos + 3 шарди) | основне сховище, джерело істини; ORM — MongoEngine | config-сервер і кожен шард — набір із 3 реплік на 3 з 4 «серверів» |
-| Elasticsearch 8.17 | повнотекстовий пошук: концепції, прес-релізи, біографії | 3 вузли, 1 репліка кожного шарду |
+| Elasticsearch 8.17 | повнотекстовий пошук: концепції, прес-релізи, біографії; лематизація українських слів (плагін analysis-ukrainian) | 3 вузли, 2 репліки кожного шарду (3 копії) |
 | Neo4j 5 | зв'язки дизайнер–колекція–бренд, колаборації, рекомендації схожих брендів | один сервер (Community); при відмові зміни чекають у черзі outbox |
-| Redis 7 | кеш пошуку з нормалізованим ключем, статистика, швидкість генератора і читача | master + репліка, 3 Sentinel (автоматичний failover) |
+| Redis 7 | кеш пошуку з нормалізованим ключем, статистика, швидкість генератора і читача | master + 2 репліки (3 копії), 3 Sentinel (автоматичний failover) |
 
 Застосунок: два вебвузли (`web`, `web-2`) за балансувальником nginx (`lb`).
+
+Генератор ставить запис на паузу, коли вільної оперативної пам'яті менше за `MEMORY_PAUSE_MB`
+(типово 1024 МБ), і продовжує, коли її стане на 512 МБ більше; стан видно на панелі керування.
+
+Тести (`tests/`): `test_write` — запис і серіалізація, `test_sharding` — ключі шардування,
+`test_consistency` — транзакції, версії, outbox, міграції, `test_search` — пошук, `test_lemmatization` —
+форми слів, `test_cache` — нормалізований ключ кешу, `test_memory_guard` — пауза запису при нестачі пам'яті,
+`test_logs` — журнал подій, `test_units` — reduce, мапери, генератор даних.
 
 ## Запуск у Docker
 
@@ -21,7 +29,7 @@ docker compose up -d --build                                      # усі се�
                                                                   # UI: http://localhost:8000 (панель керування, сторінка «Кластер»),
                                                                   # API: http://localhost:8000/docs, Neo4j Browser: http://localhost:7474
 # швидкість генератора (0–5000 записів/с) і фонового читання задається слайдерами на панелі керування
-docker compose run --rm tests                                     # автоматизовані тести (pytest)
+docker compose run --rm tests                                     # автоматизовані тести (pytest); у Windows: run_tests.bat
 docker compose run --rm tools python -m fashion.main generate --count 2000 --rate 0   # разова генерація
 docker compose run --rm tools python -m fashion.main queries      # усі запити до MongoDB
 docker compose run --rm tools python -m fashion.main benchmark    # запис: 1 шард проти 3

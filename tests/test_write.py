@@ -1,39 +1,11 @@
-"""Тест на запис у БД: об'єкт коректно серіалізується, проходить через ключ шардування
-і записується у відповідний шард без втрати даних."""
-from uuid import UUID, uuid4
+"""Тест на запис у БД: об'єкт коректно серіалізується, записується без втрати даних,
+проєкція в граф і копія стилю бренду. Розподіл по шардах — test_sharding.py."""
+from uuid import uuid4
 
 import pytest
 from bson.binary import Binary, UuidRepresentation
 
-from fashion.adapters.storage.migrations import MONGO_SHARD_KEYS
-from fashion.adapters.storage.mongo import mongo_client
 from fashion.application.dto import BrandCreateDto, CollectionFilterDto
-
-
-def _shard_clients(app) -> dict:
-    shards = {}
-    for shard in app.client.admin.command("listShards")["shards"]:
-        replica_set, hosts = shard["host"].split("/", 1)
-        shards[shard["_id"]] = mongo_client(f"mongodb://{hosts}/?replicaSet={replica_set}",
-                                            serverSelectionTimeoutMS=10_000)
-    return shards
-
-
-def _target_shards(app, collection: str, query: dict) -> list[str]:
-    """Які шарди mongos опитає для запиту — за планом виконання (explain)."""
-    plan = app.db.command("explain", {"find": collection, "filter": query}, verbosity="queryPlanner",
-                          codec_options=app.db.codec_options)  # UUID у фільтрі -> binary subtype 4
-    return [s["shardName"] for s in plan["queryPlanner"]["winningPlan"]["shards"]]
-
-
-@pytest.fixture()
-def sharded(app):
-    if not app.sharded:
-        pytest.skip("MongoDB не шардована (окремий mongod)")
-    clients = _shard_clients(app)
-    yield clients
-    for client in clients.values():
-        client.close()
 
 
 def test_document_is_serialized_correctly(app, batch_factory):
@@ -55,34 +27,6 @@ def test_document_is_serialized_correctly(app, batch_factory):
     assert restored.id == collection.id
     assert restored.title == collection.title
     assert restored.designer_ids == collection.designer_ids
-
-
-def test_garments_go_to_one_shard_by_shard_key(app, sharded, batch_factory):
-    assert MONGO_SHARD_KEYS["garments"] == [("collection_id", "hashed")]
-    batch = batch_factory(garments=25)
-    app.generation_facade.save_batch(batch)
-    collection_id: UUID = batch.collections[0].id
-
-    targets = _target_shards(app, "garments", {"collection_id": collection_id})
-    assert len(targets) == 1, f"запит за ключем шардування має йти на один шард, а не {targets}"
-    target = targets[0]
-
-    # Фізично документи лежать лише на цьому шарді
-    per_shard = {name: client[app.db.name]["garments"].count_documents({"collection_id": collection_id})
-                 for name, client in sharded.items()}
-    assert per_shard[target] == 25
-    assert sum(per_shard.values()) == 25, per_shard
-
-
-def test_collection_routed_by_hashed_id(app, sharded, batch_factory):
-    batch = batch_factory(garments=0)
-    app.generation_facade.save_batch(batch)
-    collection_id = batch.collections[0].id
-
-    [target] = _target_shards(app, "collections", {"_id": collection_id})
-    holders = [name for name, client in sharded.items()
-               if client[app.db.name]["collections"].find_one({"_id": collection_id})]
-    assert holders == [target]
 
 
 def test_no_data_loss_and_idempotent_retry(app, batch_factory):

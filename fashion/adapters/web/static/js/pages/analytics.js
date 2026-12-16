@@ -19,7 +19,7 @@ async function analyticsPage() {
       [{ label: "Шард" }, { label: "Адреса" }, ...names.map((n) => ({ label: n, num: true }))],
       data.map((s, i) => `<tr><td><span class="legend"><span><i class="s${i}"></i>${esc(s.shard)}</span></span></td>
         <td class="muted">${esc(s.host)}</td>${names.map((n) => `<td class="num">${fmt(s.counts[n])}</td>`).join("")}</tr>`))
-      + `<p class="muted">designers і brands не шардуються, тому лежать лише на первинному шарді бази.</p>`;
+      + `<p class="muted">designers і brands шардуються за хешованим _id: кожен шард тримає приблизно третину.</p>`;
   } catch (error) {
     document.getElementById("dist").innerHTML = `<div class="error">${esc(error.message)}</div>`;
   }

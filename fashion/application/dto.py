@@ -301,6 +301,9 @@ class MonitorStatsDto:
     history: list[RateSampleDto] = field(default_factory=list)
     recent_searches: list[SearchLogEntryDto] = field(default_factory=list)
     outbox_pending: int = 0       # зміни, що чекають проєкції в Elasticsearch/Neo4j
+    memory_available_mb: float | None = None   # вільна оперативна пам'ять
+    memory_pause_below_mb: float | None = None  # нижче — генератор призупиняє запис
+    generator_memory_pauses: int = 0           # скільки разів запис ставав на паузу через пам'ять
 
 
 #Черга проєкцій (transactional outbox)

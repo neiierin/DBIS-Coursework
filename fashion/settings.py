@@ -19,6 +19,7 @@ class Settings:
     neo4j_user: str = "neo4j"
     neo4j_password: str = ""
     redis_url: str | None = None
+    memory_pause_mb: float = 1024              # MEMORY_PAUSE_MB: менше вільної пам'яті — запис на паузі
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -37,4 +38,5 @@ class Settings:
             neo4j_user=os.getenv("NEO4J_USER", cls.neo4j_user),
             neo4j_password=os.getenv("NEO4J_PASSWORD", ""),
             redis_url=os.getenv("REDIS_URL") or None,
+            memory_pause_mb=float(os.getenv("MEMORY_PAUSE_MB", cls.memory_pause_mb)),
         )

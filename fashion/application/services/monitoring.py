@@ -11,7 +11,7 @@ from fashion.application.dto import (
     ClusterComponentDto, ClusterStatusDto, MonitorStatsDto, RateSampleDto, WorkerRatesDto,
 )
 from fashion.application.ports_out import (
-    ClusterStatusRepository, StorageStatsRepository, WorkerControlRepository,
+    ClusterStatusRepository, MemoryProbe, StorageStatsRepository, WorkerControlRepository,
 )
 from fashion.application.services.projection import NO_PROJECTION, ReadModelProjector
 from fashion.application.services.search import SearchStatisticsService
@@ -59,8 +59,9 @@ class MonitoringService:
 
     def __init__(self, control: WorkerControlRepository, storage: StorageStatsRepository,
                  search_statistics: SearchStatisticsService,
-                 projector: ReadModelProjector | None = None):
+                 projector: ReadModelProjector | None = None, memory: MemoryProbe | None = None):
         self._control = control
+        self._memory = memory
         self._storage = storage
         self._search_statistics = search_statistics
         self._projector = projector or NO_PROJECTION
@@ -156,6 +157,9 @@ class MonitoringService:
             history=history,
             recent_searches=self._search_statistics.recent(15),
             outbox_pending=self._projector.pending(),
+            memory_available_mb=self._memory.available_mb() if self._memory else None,
+            memory_pause_below_mb=self._memory.pause_below_mb if self._memory else None,
+            generator_memory_pauses=generator.get("memory_pauses", 0),
         )
 
     @staticmethod

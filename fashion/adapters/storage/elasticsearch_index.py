@@ -19,21 +19,25 @@ from fashion.domain.models import Collection, Designer
 
 
 ES_INDICES = {"collection": "collections", "designer": "designers"}
-ES_INDEX_VERSION = 2   # версія мапінгу/налаштувань; фізичний індекс <аліас>_v2, запити йдуть через аліас
+ES_INDEX_VERSION = 3   # версія мапінгу/налаштувань; фізичний індекс <аліас>_v3, запити йдуть через аліас
+# Лематизація: аналізатор ukrainian (плагін analysis-ukrainian, словник Morfologik) зводить слово
+# до словникової форми — «колекціями», «колекції» -> «колекція», «Києві» -> «Київ». Той самий
+# аналізатор обробляє і запит, тож будь-яка форма слова в пошуку знаходить усі інші.
+_UK_TEXT = {"type": "text", "analyzer": "ukrainian"}
 ES_MAPPINGS = {
     "collections": {"properties": {
-        "title": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
-        "concept_description": {"type": "text"},
-        "press_release": {"type": "text"},
-        "critic_review": {"type": "text"},
+        "title": {**_UK_TEXT, "fields": {"raw": {"type": "keyword"}}},
+        "concept_description": _UK_TEXT,
+        "press_release": _UK_TEXT,
+        "critic_review": _UK_TEXT,
         "season": {"type": "keyword"},
         "year": {"type": "integer"},
         "brand_id": {"type": "keyword"},
     }},
     "designers": {"properties": {
-        "name": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
-        "biography": {"type": "text"},
-        "style": {"type": "text"},
+        "name": {**_UK_TEXT, "fields": {"raw": {"type": "keyword"}}},
+        "biography": _UK_TEXT,
+        "style": _UK_TEXT,
     }},
 }
 ES_SEARCH_FIELDS = ["title^3", "name^3", "style^2", "concept_description", "press_release", "critic_review",
@@ -75,7 +79,9 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
             alias = self.alias(name)
             if self._es.indices.exists_alias(name=alias):
                 self._es.indices.put_settings(index=alias, settings={"number_of_replicas": self._replicas})
-                self._es.indices.put_mapping(index=alias, properties=mappings["properties"])   # нові поля
+                if self.physical(name) in self._es.indices.get_alias(name=alias):
+                    self._es.indices.put_mapping(index=alias, properties=mappings["properties"])  # нові поля
+                # інакше аліас ще на старій версії — її переносить міграція 010
             elif not self._es.indices.exists(index=alias):   # нова установка
                 try:
                     self._es.indices.create(index=self.physical(name), settings=self._settings(),
@@ -115,6 +121,33 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
                 actions.append({"remove_index": {"index": self.alias(name)}})   # атомарно з add
             self._es.indices.update_aliases(actions=actions)
         return {name: counts.get(name, 0) for name in targets}
+
+    def upgrade_to_current(self) -> dict:
+        """Аліас на старій версії індексу -> новий фізичний індекс із поточним мапінгом.
+        Перенесення на сервері (_reindex із зовнішніми версіями), потім атомарне перемикання
+        аліаса і ще один _reindex — дописати зміни, які проєкція встигла внести в старий індекс.
+        Пошук увесь час працює."""
+        counts = {}
+        for name, mappings in ES_MAPPINGS.items():
+            alias, target = self.alias(name), self.physical(name)
+            if not self._es.indices.exists_alias(name=alias):
+                continue
+            [old] = list(self._es.indices.get_alias(name=alias))
+            if old == target:
+                continue
+            if self._es.indices.exists(index=target):   # залишок перерваної спроби
+                self._es.indices.delete(index=target)
+            self._es.indices.create(index=target, settings={**self._settings(), "refresh_interval": "-1"},
+                                    mappings=mappings)
+            copy = dict(source={"index": old}, dest={"index": target, "version_type": "external"},
+                        conflicts="proceed", wait_for_completion=True, refresh=True)
+            counts[name] = self._es.options(request_timeout=3600).reindex(**copy)["created"]
+            self._es.indices.put_settings(index=target, settings={"refresh_interval": "1s"})
+            self._es.indices.update_aliases(actions=[{"remove": {"index": old, "alias": alias}},
+                                                     {"add": {"index": target, "alias": alias}}])
+            counts[name] += self._es.options(request_timeout=3600).reindex(**copy)["created"]
+            self._es.indices.delete(index=old)
+        return counts
 
     @staticmethod
     def _phrase(text: str, boost: float = 1.0) -> dict:
