@@ -1,8 +1,9 @@
+"use strict";
 // Зображення, що малюються з даних (SVG): аватар дизайнера, знак бренду, обкладинка колекції,
 // силует речі. Той самий id завжди дає ту саму картинку.
 
-const ART_COLORS = ["#496f5d", "#664c43", "#cb8589", "#796465", "#8a9a6b", "#b07a5a", "#5d7a8c", "#a5687a"];
-const ART_LIGHT = ["#eae2b7", "#f3eed5", "#f2dcd5", "#d3dcc6", "#e6d3c3"];
+const ART_COLORS = ["#85253c", "#251e1f", "#216653", "#522131", "#8b7d74", "#984817", "#5b4a44", "#a5687a"];
+const ART_LIGHT = ["#faf9f6", "#efe6dc", "#f5ddae", "#e8e2da", "#fbe7db"];
 
 function seeded(text) {
   let h = 2166136261;
@@ -55,10 +56,10 @@ function brandSvg(brand, size = 64) {
 }
 
 const COVER_PALETTES = [
-  ["#d3dcc6", "#cb8589", "#eae2b7", "#496f5d"],
-  ["#664c43", "#796465", "#b07a5a", "#eae2b7"],
-  ["#5d7a8c", "#eae2b7", "#cb8589", "#f3eed5"],
-  ["#8a9a6b", "#664c43", "#e6d3c3", "#a5687a"],
+  ["#efe6dc", "#85253c", "#d9b8a6", "#251e1f"],
+  ["#251e1f", "#85253c", "#8b7d74", "#efe6dc"],
+  ["#216653", "#efe6dc", "#c99a8c", "#faf9f6"],
+  ["#d8cfc5", "#522131", "#216653", "#faf9f6"],
 ];
 
 function coverSvg(collection, className = "cover") {

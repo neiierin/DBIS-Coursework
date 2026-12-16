@@ -15,7 +15,7 @@ def search(app):
 
 @pytest.fixture()
 def http(app):
-    from fashion.adapters.web import Controllers, create_app
+    from fashion.adapters.web.routes import Controllers, create_app
     web = create_app(Controllers(
         designers=app.designer_controller, brands=app.brand_controller,
         collections=app.collection_controller, search=app.search_controller,
@@ -76,3 +76,23 @@ def test_cache_normalized_key_hits(app, search, batch_factory, marker):
     assert not first.cached and second.cached
     assert first.cache_key == second.cache_key
     assert second.total == first.total and second.total > 0
+
+
+def test_whole_sentence_is_found(app, search, batch_factory, marker):
+    """Ціле речення з коментаря критика: у лапках — лише дослівний збіг, без лапок — він першим."""
+    batch = batch_factory(garments=0, text=marker)
+    sentence = f"Палітра {marker} тримає увесь показ"
+    batch.collections[0].critic_review = f"«Тест». {sentence}. Оцінка: 9 з 10."
+    other = batch_factory(garments=0, text="")   # ті самі слова, інший порядок
+    other.collections[0].critic_review = f"Увесь показ тримає {marker} палітра."
+    app.generation_facade.save_batch(batch)
+    app.generation_facade.save_batch(other)
+    app.search_index.refresh()
+
+    exact = search.search(SearchRequestDto(query=f'"{sentence}"', entity_types=["collection"]))
+    assert [h.entity_id for h in exact.hits] == [batch.collections[0].id]
+    assert f"<mark>{sentence}</mark>" in exact.hits[0].highlight   # речення підсвічене цілим
+
+    loose = search.search(SearchRequestDto(query=sentence, entity_types=["collection"]))
+    assert loose.hits[0].entity_id == batch.collections[0].id
+    assert other.collections[0].id in {h.entity_id for h in loose.hits}

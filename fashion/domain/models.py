@@ -41,6 +41,8 @@ class Collection:
     video_url: str
     brand_id: UUID
     designer_ids: list[UUID] = field(default_factory=list)
+    critic_review: str = ""
+    brand_style: str = ""   # копія стилю бренду: фільтр за стилем без звернення до брендів
     version: int = 1
 
 # Garment

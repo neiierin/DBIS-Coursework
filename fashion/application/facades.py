@@ -2,22 +2,27 @@ import time
 from uuid import UUID
 
 from fashion.application.dto import (
-    DesignerCardDto, BrandCreateDto, BrandDetailsDto, BrandDto, ClusterStatusDto, CollectionCreateDto,
-    CollectionDetailsDto, CollectionDto, CollectionFilterDto, DesignerCreateDto,
-    DesignerDetailsDto, DesignerDto, GarmentCreateDto, GarmentDetailsDto, GarmentDto,
-    GenerationBatchDto, LogLevelDto, LogQueryDto, LogSearchResultDto, LogSettingsDto,
-    MapReduceResultDto, MonitorStatsDto, RecommendationDto, SearchRequestDto, SearchResultDto,
-    ShardDistributionDto, WorkerRatesDto,
+    BrandCreateDto, BrandDetailsDto, BrandDto, ClusterStatusDto, CollectionCreateDto, CollectionDetailsDto,
+    CollectionDto, CollectionFilterDto, DesignerCardDto, DesignerCreateDto, DesignerDetailsDto, DesignerDto,
+    GarmentCreateDto, GarmentDetailsDto, GarmentDto, GenerationBatchDto, LogLevelDto, LogQueryDto,
+    LogSearchResultDto, LogSettingsDto, MapReduceResultDto, MonitorStatsDto, RecommendationDto,
+    SearchRequestDto, SearchResultDto, ShardDistributionDto, WorkerRatesDto,
 )
 from fashion.application.ports_in import (
-    AnalyticsUseCase, ClusterUseCase, BrandUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
+    AnalyticsUseCase, BrandUseCase, ClusterUseCase, CollectionUseCase, DesignerUseCase, GenerationUseCase,
     LogUseCase, MonitoringUseCase, RecommendationUseCase, SearchUseCase, WorkerUseCase,
 )
-from fashion.application.services import (
-    BrandInformationService, BrandRecommendationService, ClusterStatusService, CollaborationService,
-    CollectionInformationService, DataGenerationService, DesignerInformationService,
-    FullTextSearchService, GarmentInformationService, LogService, MonitoringService, SearchCacheService,
-    SearchStatisticsService, ShardMapReduceService,
+from fashion.application.services.analytics import ShardMapReduceService
+from fashion.application.services.catalog import (
+    BrandInformationService, CollectionInformationService, DesignerInformationService,
+    GarmentInformationService,
+)
+from fashion.application.services.generation import DataGenerationService
+from fashion.application.services.logs import LogService
+from fashion.application.services.monitoring import ClusterStatusService, MonitoringService
+from fashion.application.services.relations import BrandRecommendationService, CollaborationService
+from fashion.application.services.search import (
+    FullTextSearchService, SearchCacheService, SearchStatisticsService,
 )
 
 

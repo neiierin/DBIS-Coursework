@@ -1,12 +1,13 @@
 """Тест на запис у БД: об'єкт коректно серіалізується, проходить через ключ шардування
 і записується у відповідний шард без втрати даних."""
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from bson.binary import Binary, UuidRepresentation
 
-from fashion.adapters.migrations import MONGO_SHARD_KEYS
-from fashion.adapters.outbound import mongo_client
+from fashion.adapters.storage.migrations import MONGO_SHARD_KEYS
+from fashion.adapters.storage.mongo import mongo_client
+from fashion.application.dto import BrandCreateDto, CollectionFilterDto
 
 
 def _shard_clients(app) -> dict:
@@ -107,3 +108,17 @@ def test_graph_projection_written(app, batch_factory):
     collaborations = app.graph.find_collaborations(first.id)
     assert [c.partner_id for c in collaborations] == [second.id]
     assert collaborations[0].collection_id == batch.collections[0].id
+
+
+def test_style_filter_uses_brand_style_copy(app, batch_factory):
+    """Стиль бренду копіюється в колекцію; зміна стилю бренду оновлює копію в його колекціях."""
+    batch = batch_factory(garments=0)
+    app.generation_facade.save_batch(batch)
+    brand, collection = batch.brands[0], batch.collections[0]
+    assert app.collection_repository.get_by_id(collection.id).brand_style == "мінімалізм"
+
+    style = f"тест-стиль {uuid4().hex[:8]}"
+    app.brands.update(brand.id, BrandCreateDto(brand.name, brand.head_designer_id, style))
+    found = app.collections.filter(CollectionFilterDto(style=style, season="SS", year=2026))
+    assert [c.id for c in found] == [collection.id]
+    assert app.collections.filter(CollectionFilterDto(style=style, season="FW")) == []

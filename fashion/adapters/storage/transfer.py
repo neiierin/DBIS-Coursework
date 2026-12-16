@@ -25,7 +25,8 @@ from dataclasses import dataclass, field
 from pymongo import DeleteOne, MongoClient, ReplaceOne
 from pymongo.errors import BulkWriteError
 
-from fashion.adapters.migrations import MigrationContext, MigrationRunner
+from fashion.adapters.storage.migrations import MigrationContext, MigrationRunner
+
 
 log = logging.getLogger("fashion.transfer")
 

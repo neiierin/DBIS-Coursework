@@ -19,7 +19,8 @@ from uuid import uuid4
 from pymongo import MongoClient
 from pymongo.collection import Collection
 
-from fashion.adapters.outbound import is_sharded_cluster
+from fashion.adapters.storage.mongo import is_sharded_cluster
+
 
 log = logging.getLogger("fashion.benchmark")
 

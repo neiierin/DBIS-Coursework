@@ -1,4 +1,4 @@
-"""HTTP-адаптер: FastAPI-маршрути -> REST-контролери; статичний фронтенд з web_static/.
+"""HTTP-адаптер: FastAPI-маршрути -> REST-контролери; статичний фронтенд з static/.
 
 Повний шлях запиту: браузер -> маршрут FastAPI -> *Controller -> *Facade (UseCase)
 -> *Service -> *Repository (порт) -> адаптер MongoDB / Elasticsearch / Neo4j / Redis -> БД і назад.
@@ -20,9 +20,9 @@ from pydantic import BaseModel
 from pymongo.errors import ConnectionFailure, PyMongoError
 from redis import RedisError
 
-from fashion.adapters.inbound import (
-    AnalyticsController, BrandController, ClusterController, CollectionController,
-    DesignerController, LogController, MonitorController, RecommendationController, SearchController,
+from fashion.adapters.web.controllers import (
+    AnalyticsController, BrandController, ClusterController, CollectionController, DesignerController,
+    LogController, MonitorController, RecommendationController, SearchController,
 )
 from fashion.application.dto import (
     BrandCreateDto, CollectionCreateDto, DesignerCreateDto, GarmentCreateDto, LogLevelDto, LogQueryDto,
@@ -33,7 +33,8 @@ from fashion.application.errors import (
 )
 from fashion.domain.models import SEASON_LABELS
 
-STATIC_DIR = Path(__file__).parent / "web_static"
+
+STATIC_DIR = Path(__file__).parent / "static"
 log = logging.getLogger("fashion.web")
 
 DOCUMENT_VALIDATION_FAILURE = 121
@@ -108,21 +109,11 @@ def create_app(c: Controllers) -> FastAPI:
     async def precondition_failed(_: Request, error: ConcurrentModificationError):
         return JSONResponse(status_code=412, content={"detail": str(error), "current_version": error.actual})
 
-    @app.exception_handler(ValidationFailedError)
-    async def invalid(_: Request, error: ValidationFailedError):
-        return JSONResponse(status_code=422, content={"detail": str(error)})
-
-    @app.exception_handler(NotFoundError)
-    async def not_found(_: Request, error: NotFoundError):
-        return JSONResponse(status_code=404, content={"detail": str(error)})
-
-    @app.exception_handler(IntegrityViolationError)
-    async def conflict(_: Request, error: IntegrityViolationError):
-        return JSONResponse(status_code=409, content={"detail": str(error)})
-
-    @app.exception_handler(DependencyUnavailableError)
-    async def unavailable(_: Request, error: DependencyUnavailableError):
-        return JSONResponse(status_code=503, content={"detail": str(error)})
+    # Помилки застосунку -> код HTTP з текстом помилки
+    for error_type, status in ((ValidationFailedError, 422), (NotFoundError, 404),
+                               (IntegrityViolationError, 409), (DependencyUnavailableError, 503)):
+        app.add_exception_handler(error_type, lambda _, error, status=status:
+                                  JSONResponse(status_code=status, content={"detail": str(error)}))
 
     # Збої сховищ: недоступний шард / вузол -> 503 (спробуйте пізніше), а не «внутрішня помилка» 500
     @app.exception_handler(PyMongoError)

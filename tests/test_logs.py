@@ -7,7 +7,7 @@ import pytest
 from fashion.adapters.log_stream import LogLevelWatcher, LogStreamHandler
 from fashion.application.dto import LogEntryDto, LogLevelDto, LogQueryDto
 from fashion.application.ports_out import LogStoreRepository
-from fashion.application.services import LogService
+from fashion.application.services.logs import LogService
 
 
 class MemoryLogStore(LogStoreRepository):

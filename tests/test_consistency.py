@@ -13,12 +13,13 @@ from fashion.application.errors import (
 )
 from fashion.domain.models import Collection, Designer
 
+
 THREADS = 8
 
 
 @pytest.fixture()
 def http(app):
-    from fashion.adapters.web import Controllers, create_app
+    from fashion.adapters.web.routes import Controllers, create_app
     return TestClient(create_app(Controllers(
         designers=app.designer_controller, brands=app.brand_controller,
         collections=app.collection_controller, search=app.search_controller,

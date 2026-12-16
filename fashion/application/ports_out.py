@@ -77,9 +77,11 @@ class BrandRepository(CrudRepository[Brand], ABC):
 
 class CollectionRepository(CrudRepository[Collection], ABC):
     @abstractmethod
-    def find_by_filter(self, f: CollectionFilterDto,
-                       brand_ids: list[UUID] | None = None) -> list[Collection]:
-        """Сезон і рік беруться з f; стиль сервіс заздалегідь перетворює на brand_ids."""
+    def find_by_filter(self, f: CollectionFilterDto) -> list[Collection]:
+        """Сезон, рік і стиль бренду (поле brand_style колекції)."""
+    @abstractmethod
+    def set_brand_style(self, brand_id: UUID, style: str) -> int:
+        """Оновлює копію стилю в усіх колекціях бренду."""
     @abstractmethod
     def find_by_brand_id(self, brand_id: UUID) -> list[Collection]: ...
     @abstractmethod

@@ -10,14 +10,13 @@ from uuid import uuid4
 
 import pytest
 
-from fashion.application.dto import (
-    BrandDto, CollectionDto, DesignerDto, GarmentDto, GenerationBatchDto,
-)
+from fashion.application.dto import BrandDto, CollectionDto, DesignerDto, GarmentDto, GenerationBatchDto
 
 
 @pytest.fixture(scope="session")
 def app():
-    from fashion.main import Settings, build_application
+    from fashion.bootstrap import build_application
+    from fashion.settings import Settings
     settings = Settings.from_env()
     settings.mongo_db = os.getenv("TEST_MONGO_DB", "fashion_test")
     settings.background_projection = False   # тести перевіряють ES/Neo4j одразу після save_batch

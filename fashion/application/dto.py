@@ -80,6 +80,7 @@ class CollectionCreateDto:
     video_url: str
     brand_id: UUID
     designer_ids: list[UUID]
+    critic_review: str = ""   # коментар модного критика
 
 
 @dataclass
@@ -93,6 +94,8 @@ class CollectionDto:
     video_url: str
     brand_id: UUID
     designer_ids: list[UUID]
+    critic_review: str = ""
+    brand_style: str = ""
     version: int = 1
 
 
@@ -152,6 +155,7 @@ class SearchRequestDto:
     page: int = 0
     size: int = 20
     stems: list[str] = field(default_factory=list)   # основи слів запиту — для підсвічування форм слова
+    phrases: list[str] = field(default_factory=list)  # фрази в лапках — шукаються дослівно
 
 
 @dataclass

@@ -8,7 +8,7 @@
   * перетворення документ <-> об'єкт (UUID, списки, значення за замовчуванням).
 
 Чого ORM не робить, і чому:
-  * індекси та $jsonSchema створюють міграції (fashion/adapters/migrations.py), а не ORM
+  * індекси та $jsonSchema створюють міграції (fashion/adapters/storage/migrations.py), а не ORM
     (auto_create_index=False): побудова індексу на сотнях тисяч документів не повинна
     запускатися неявно при першому запиті;
   * MongoEngine 0.29 не підтримує сесій, тож запис усередині транзакцій (і пакетний запис
@@ -73,6 +73,8 @@ class CollectionDocument(Document):
     video_url = StringField(required=True, regex=r"^https?://")
     brand_id = UUIDField(required=True, binary=True)
     designer_ids = ListField(UUIDField(binary=True), required=True)
+    critic_review = StringField(default="")
+    brand_style = StringField(default="")
     version = IntField(min_value=1, default=1)
 
 

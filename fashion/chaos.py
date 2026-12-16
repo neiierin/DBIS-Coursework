@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException
 
 from fashion.logging_setup import setup_logging
 
+
 log = logging.getLogger("fashion.chaos")
 NODES = ("node1", "node2", "node3", "node4")
 PROJECT = os.getenv("COMPOSE_PROJECT_NAME", "dbis-coursework")
@@ -91,7 +92,7 @@ def main() -> None:
     setup_logging(Path(os.getenv("LOG_DIR", "logs")), "chaos.log")
     if os.getenv("REDIS_URL"):   # дії пульта видно на сторінці «Логи»
         from fashion.adapters import log_stream
-        from fashion.adapters.outbound import RedisLogStoreRepository, redis_client
+        from fashion.adapters.storage.redis_store import RedisLogStoreRepository, redis_client
         log_stream.install(RedisLogStoreRepository(redis_client(os.environ["REDIS_URL"])), "chaos", {})
     if not Path(SOCKET).exists():
         log.error("Немає %s: керування відмовами вимкнено", SOCKET)

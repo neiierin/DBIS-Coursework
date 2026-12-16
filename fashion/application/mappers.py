@@ -44,8 +44,9 @@ class CollectionMapper:
         return d.CollectionDto(**asdict(entity))
 
     @staticmethod
-    def to_entity(dto: d.CollectionCreateDto, id: UUID | None = None) -> m.Collection:
-        return m.Collection(id=id or uuid4(), **asdict(dto))
+    def to_entity(dto: d.CollectionCreateDto, id: UUID | None = None,
+                  brand_style: str = "") -> m.Collection:
+        return m.Collection(id=id or uuid4(), brand_style=brand_style, **asdict(dto))
 
     @staticmethod
     def from_dto(dto: d.CollectionDto) -> m.Collection:

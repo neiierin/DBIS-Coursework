@@ -453,7 +453,7 @@ services:
   demo:                           # перевірка образу
     <<: *app
     container_name: fashion-demo
-    command: ["python", "-m", "fashion.docker_demo"]
+    command: ["python", "-m", "fashion.tools.docker_demo"]
     environment:
       <<: *app-env
       MONGO_DB: docker_demo

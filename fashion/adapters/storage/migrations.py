@@ -61,6 +61,8 @@ MONGO_SCHEMAS: dict[str, dict] = {
             "video_url": {"bsonType": "string", "pattern": "^https?://"},
             "brand_id": _UUID,
             "designer_ids": {"bsonType": "array", "items": _UUID},
+            "critic_review": _TEXT,
+            "brand_style": _TEXT,
         },
     },
     "garments": {
@@ -70,6 +72,12 @@ MONGO_SCHEMAS: dict[str, dict] = {
                        "material": _NAME},
     },
 }
+
+_BRAND_STYLE_INDEXES = [
+    IndexModel([("brand_style", ASCENDING), ("year", DESCENDING), ("_id", ASCENDING)], name="style_year_id"),
+    IndexModel([("brand_style", ASCENDING), ("season", ASCENDING), ("year", DESCENDING), ("_id", ASCENDING)],
+               name="style_season_year_id"),
+]
 
 MONGO_INDEXES: dict[str, list[IndexModel]] = {
     "designers": [IndexModel([("name", ASCENDING)], name="name")],
@@ -85,6 +93,7 @@ MONGO_INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("brand_id", ASCENDING), ("year", DESCENDING), ("title", ASCENDING)],
                    name="brand_year_title"),
         IndexModel([("designer_ids", ASCENDING)], name="designer_ids"),
+        *_BRAND_STYLE_INDEXES,
     ],
     "garments": [IndexModel([("collection_id", ASCENDING), ("name", ASCENDING)],
                             name="collection_name")],
@@ -176,6 +185,11 @@ def _m001_initial_schema(ctx: MigrationContext) -> str:
     return f"4 колекції з $jsonSchema та індексами; шардування: {'так' if sharded else 'ні (не mongos)'}"
 
 
+def _versioned(schema: dict) -> dict:
+    return {**schema, "required": schema["required"] + ["version"],
+            "properties": {**schema["properties"], "version": _VERSION}}
+
+
 def _m002_document_version(ctx: MigrationContext) -> str:
     """Оптимістичне блокування: поле version у кожному документі (expand + backfill)."""
     updated = {}
@@ -184,9 +198,7 @@ def _m002_document_version(ctx: MigrationContext) -> str:
         result = ctx.db[name].update_many({"version": {"$exists": False}}, {"$set": {"version": 1}})
         updated[name] = result.modified_count
     for name, schema in MONGO_SCHEMAS.items():
-        versioned = {**schema, "required": schema["required"] + ["version"],
-                     "properties": {**schema["properties"], "version": _VERSION}}
-        _set_validator(ctx.db, name, versioned)
+        _set_validator(ctx.db, name, _versioned(schema))
     return "version: 1 для " + ", ".join(f"{n} {c}" for n, c in updated.items())
 
 
@@ -239,6 +251,21 @@ def _m006_collection_order(ctx: MigrationContext) -> str:
     return "collections: індекси year_id і season_year_id"
 
 
+def _m007_critic_review(ctx: MigrationContext) -> str:
+    """Нове необов'язкове поле collections.critic_review (expand). Старі колекції заповнює
+    команда critic-reviews: 1,7 млн документів не варто переписувати під час старту застосунку."""
+    _set_validator(ctx.db, "collections", _versioned(MONGO_SCHEMAS["collections"]))
+    return "collections: поле critic_review у $jsonSchema"
+
+
+def _m008_brand_style(ctx: MigrationContext) -> str:
+    """Копія стилю бренду в колекції + індекси для фільтра «стиль бренду». Раніше фільтр
+    підставляв у $in десятки тисяч id брендів (≈1,4 с). Старі колекції заповнює команда brand-styles."""
+    _set_validator(ctx.db, "collections", _versioned(MONGO_SCHEMAS["collections"]))
+    ctx.db.collections.create_indexes(_BRAND_STYLE_INDEXES)
+    return "collections: поле brand_style, індекси style_year_id і style_season_year_id"
+
+
 MIGRATIONS: list[Migration] = [
     Migration("001_initial_schema", "Колекції, $jsonSchema, індекси, ключі шардування", _m001_initial_schema),
     Migration("002_document_version", "Поле version для оптимістичного блокування", _m002_document_version),
@@ -247,6 +274,8 @@ MIGRATIONS: list[Migration] = [
               _m004_search_index_versions),
     Migration("005_list_order", "Порядок списків: спершу нові, за українською абеткою", _m005_list_order),
     Migration("006_collection_order", "Колекції в межах року — за id", _m006_collection_order),
+    Migration("007_critic_review", "Коментар критика до колекції", _m007_critic_review),
+    Migration("008_brand_style", "Стиль бренду в колекції для швидкого фільтра", _m008_brand_style),
 ]
 
 

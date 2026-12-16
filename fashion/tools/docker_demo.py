@@ -11,10 +11,12 @@ from uuid import uuid4
 
 from pymongo.errors import PyMongoError
 
-from fashion.adapters.migrations import MigrationContext, MigrationRunner
-from fashion.adapters.outbound import MongoDesignerRepository, connect_orm
+from fashion.adapters.storage.migrations import MigrationContext, MigrationRunner
+from fashion.adapters.storage.mongo import connect_orm
+from fashion.adapters.storage.mongo_repositories import MongoDesignerRepository
 from fashion.domain.models import Designer
 from fashion.logging_setup import setup_logging
+
 
 log = logging.getLogger("fashion.docker_demo")
 
