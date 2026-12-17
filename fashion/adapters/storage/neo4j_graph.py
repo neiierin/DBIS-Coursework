@@ -122,6 +122,17 @@ class _Neo4jRepository:
         return records
 
 
+    def clear(self) -> int:
+        """Видаляє всі вузли й зв'язки частинами, щоб не вичерпати пам'ять Neo4j."""
+        deleted = 0
+        while True:
+            [record] = self._query("clear", "MATCH (n) WITH n LIMIT 10000 DETACH DELETE n "
+                                            "RETURN count(n) AS n", write=True)
+            if not record["n"]:
+                return deleted
+            deleted += record["n"]
+
+
 class Neo4jRelationRepository(_Neo4jRepository, RelationGraphRepository):
     """Рядки пакета сортуються за id: паралельні транзакції беруть блокування вузлів в одному
     порядку, що зменшує ймовірність взаємоблокування (DeadlockDetected). Якщо воно все ж

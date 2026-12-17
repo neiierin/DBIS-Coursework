@@ -71,6 +71,13 @@ class ElasticsearchSearchRepository(SearchIndexRepository):
     def physical(self, name: str) -> str:
         return f"{self._prefix}{name}_v{ES_INDEX_VERSION}"
 
+    def clear(self) -> int:
+        """Видаляє всі документи; індекси, мапінги й аліаси лишаються."""
+        aliases = ",".join(self.alias(name) for name in ES_MAPPINGS)
+        result = self._es.options(request_timeout=3600).delete_by_query(
+            index=aliases, query={"match_all": {}}, conflicts="proceed", refresh=True)
+        return result["deleted"]
+
     def _settings(self) -> dict:
         return {"number_of_shards": 3, "number_of_replicas": self._replicas}
 

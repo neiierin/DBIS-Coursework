@@ -29,6 +29,22 @@ def reindex(app: Application) -> None:
     app.projector.invalidate_search_cache()
 
 
+DATA_COLLECTIONS = ("garments", "collections", "brands", "designers", "projection_outbox")
+
+
+def clear_data(app: Application) -> None:
+    """Видаляє всі дані з MongoDB, Elasticsearch, Neo4j і кешу Redis. Схема лишається:
+    шардування, індекси, аліаси ES і журнал міграцій."""
+    for name in DATA_COLLECTIONS:
+        log.info("MongoDB %s: видалено %d", name, app.db[name].delete_many({}).deleted_count)
+    if app.search_index is not None:
+        log.info("Elasticsearch: видалено %d", app.search_index.clear())
+    if app.graph is not None:
+        log.info("Neo4j: видалено вузлів %d", app.graph.clear())
+    app.projector.invalidate_search_cache()
+    log.info("Базу очищено")
+
+
 def add_critic_reviews(app: Application, workers: int = 4) -> None:
     """Колекціям, створеним до появи поля, — коментар критика в MongoDB і Elasticsearch.
     Текст залежить лише від id, тож повторний запуск після збою дає той самий результат.

@@ -6,6 +6,7 @@
     python -m fashion.main generate [--count N] [--rate R] [--seed S]   разова генерація N записів
     python -m fashion.main queries                     усі запити до MongoDB на живих даних
     python -m fashion.main reindex                     перебудувати Elasticsearch і Neo4j з MongoDB
+    python -m fashion.main clear                       видалити всі дані (схема лишається)
     python -m fashion.main critic-reviews              коментарі критиків колекціям, де їх ще немає
     python -m fashion.main brand-styles                стиль бренду в колекціях, створених до міграції 008
     python -m fashion.main migrate [--status]          застосувати міграції схеми / показати журнал
@@ -34,7 +35,7 @@ from fashion.adapters.workers.reader import ShadowReader
 from fashion.application.services.logs import LogService
 from fashion.bootstrap import build_application
 from fashion.logging_setup import configured_levels, setup_logging
-from fashion.maintenance import add_brand_styles, add_critic_reviews, reindex, run_queries
+from fashion.maintenance import add_brand_styles, add_critic_reviews, clear_data, reindex, run_queries
 from fashion.settings import Settings
 
 
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     reader.add_argument("--threads", type=int, default=16)
     commands.add_parser("queries", help="виконати всі запити до MongoDB і вивести результат")
     commands.add_parser("reindex", help="перебудувати Elasticsearch і Neo4j з MongoDB")
+    commands.add_parser("clear", help="видалити всі дані з усіх БД (схема лишається)")
     commands.add_parser("critic-reviews", help="коментарі критиків колекціям, де їх ще немає")
     commands.add_parser("brand-styles", help="стиль бренду в колекціях, створених до міграції 008")
     migrate = commands.add_parser("migrate", help="застосувати міграції схеми")
@@ -128,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
             run_queries(app)
         elif args.command == "reindex":
             reindex(app)
+        elif args.command == "clear":
+            clear_data(app)
         elif args.command == "critic-reviews":
             add_critic_reviews(app)
         elif args.command == "brand-styles":

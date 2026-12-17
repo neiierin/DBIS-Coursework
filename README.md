@@ -35,6 +35,7 @@ docker compose run --rm tools python -m fashion.main queries      # усі за�
 docker compose run --rm tools python -m fashion.main benchmark    # запис: 1 шард проти 3
 docker compose run --rm tools python -m fashion.main loadtest --rps 10 20 50   # навантажувальний тест API
 docker compose run --rm tools python -m fashion.main reindex      # перебудова Elasticsearch і Neo4j з MongoDB
+docker compose run --rm tools python -m fashion.main clear        # видалити всі дані (у Windows: clear_db.bat)
 docker compose run --rm tools python -m fashion.main migrate [--status]        # міграції схеми / журнал
 docker compose --profile migration up -d mongo-target            # окремий сервер-ціль
 docker compose run --rm tools python -m fashion.main transfer --target-uri mongodb://mongo-target:27017   # онлайн-перенесення бази
