@@ -31,15 +31,16 @@ class CollaborationService:
     def get_collections(self, designer_id: UUID) -> list[CollectionDto]:
         return [CollectionMapper.to_dto(c) for c in self._collections.find_by_designer_id(designer_id)]
 
-    def get_collaborations(self, designer_id: UUID) -> list[CollaborationDto]:
+    def get_collaborations(self, designer_id: UUID) -> list[CollaborationDto] | None:
+        """None — Neo4j недоступний: картка відкривається з даними MongoDB, а замість
+        колаборацій користувач бачить «інформація тимчасово недоступна» (не «немає колаборацій»)."""
         if self._relations is None:
             return []
         try:
             return self._relations.find_collaborations(designer_id)
         except DependencyUnavailableError as error:
-            # Neo4j недоступний: картка відкривається, лише без колаборацій
-            log.warning("Колаборації недоступні: %s", error)
-            return []
+            log.debug("Колаборації недоступні: %s", error)
+            return None
 
 
 class BrandRecommendationService:
@@ -51,14 +52,15 @@ class BrandRecommendationService:
         self._brands = brand_repository
         self._garments = garment_repository
 
-    def similar_brands(self, brand_id: UUID, limit: int = 6) -> list[SimilarBrandDto]:
+    def similar_brands(self, brand_id: UUID, limit: int = 6) -> list[SimilarBrandDto] | None:
+        """None — Neo4j недоступний (рекомендації повністю спираються на граф)."""
         if self._graph is None:
             return []
         try:
             links = self._graph.find_similar_brands(brand_id, limit)
         except DependencyUnavailableError as error:
-            log.warning("Рекомендації брендів недоступні: %s", error)
-            return []
+            log.debug("Рекомендації брендів недоступні: %s", error)
+            return None
         brands = {b.id: b for b in self._brands.get_by_ids([link.brand_id for link in links])}
         return [SimilarBrandDto(BrandMapper.to_dto(brands[link.brand_id]), link.shared_designers,
                                 link.same_style)

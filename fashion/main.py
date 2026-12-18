@@ -13,6 +13,7 @@
     python -m fashion.main transfer --target-uri URI   онлайн-перенесення бази на інший сервер
     python -m fashion.main benchmark [--docs N]        запис: один шард проти трьох
     python -m fashion.main loadtest [--rps 10 20 50]   навантажувальний тест HTTP API (затримка, RPS)
+    python -m fashion.main capacity [--seconds 10]     межа кожного шару окремо — діаграма вузьких місць
 
 Налаштування — змінні оточення (див. Settings): MONGO_URI, MONGO_DB, MONGO_READ_PREFERENCE,
 MONGO_TRANSACTIONS, AUTO_MIGRATE, ES_URL (кілька вузлів через кому), ES_INDEX_PREFIX, ES_REPLICAS,
@@ -86,6 +87,11 @@ def main(argv: list[str] | None = None) -> int:
     loadtest.add_argument("--url", default=os.getenv("API_URL", "http://web:8000"))
     loadtest.add_argument("--rps", type=float, nargs="+", default=[10, 20, 50])
     loadtest.add_argument("--seconds", type=float, default=20)
+    capacity = commands.add_parser("capacity", help="пропускна здатність кожного шару (діаграма вузьких місць)")
+    capacity.add_argument("--url", default=os.getenv("API_URL", "http://lb:8000"))
+    capacity.add_argument("--seconds", type=float, default=10, help="тривалість вимірювання кожного шару")
+    capacity.add_argument("--processes", type=int, default=4)
+    capacity.add_argument("--threads", type=int, default=8, help="потоків у кожному процесі")
     args = parser.parse_args(argv)
 
     setup_logging(Path(os.getenv("LOG_DIR", "logs")), f"{args.command}.log")
@@ -101,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "loadtest":
         from fashion.tools.loadtest import run_loadtest
         run_loadtest(args.url, args.rps, args.seconds, Path(os.getenv("LOG_DIR", "logs")))
+        return 0
+    if args.command == "capacity":
+        from fashion.tools.capacity import run_capacity
+        run_capacity(settings, args.url, args.seconds, Path(os.getenv("LOG_DIR", "logs")),
+                     args.processes, args.threads)
         return 0
 
     app = build_application(settings, migrate=False if args.command == "migrate" else None)

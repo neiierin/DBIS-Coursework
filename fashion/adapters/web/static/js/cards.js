@@ -57,6 +57,16 @@ function orderSwitch(section, order) {
   return `<div class="switch">${option("new", "Спершу нові")}${option("name", "За абеткою")}</div>`;
 }
 
+// Розділ, що спирається на допоміжне сховище (граф Neo4j). Якщо воно недоступне, API
+// позначає розділ у data.unavailable — показуємо повідомлення замість (хибного) «нічого немає»
+const isUnavailable = (data, section) => (data.unavailable || []).includes(section);
+function unavailableNotice(data) {
+  return `<div class="notice">⚠ ${esc(data.unavailable_message)}</div>`;
+}
+function graphSection(data, section, render) {
+  return isUnavailable(data, section) ? unavailableNotice(data) : render();
+}
+
 function collaborationsTable(items) {
   return table([{ label: "Партнер-дизайнер" }, { label: "Спільна колекція" }, { label: "Рік", num: true }],
     items.map((c) => `<tr><td class="with-art">${avatarSvg({ id: c.partner_id, name: c.partner_name }, 28)}<a href="#/designers/${c.partner_id}">${esc(c.partner_name)}</a></td>

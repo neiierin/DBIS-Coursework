@@ -3,6 +3,7 @@
 Повний шлях запиту: браузер -> маршрут FastAPI -> *Controller -> *Facade (UseCase)
 -> *Service -> *Repository (порт) -> адаптер MongoDB / Elasticsearch / Neo4j / Redis -> БД і назад.
 """
+import json
 import logging
 import os
 import re
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+import pymongo
 from elastic_transport import ConnectionError as EsConnectionError
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -39,9 +41,10 @@ log = logging.getLogger("fashion.web")
 
 DOCUMENT_VALIDATION_FAILURE = 121
 SLOW_REQUEST_MS = 2000   # повільніші запити — попередження в журналі
-# HostUnreachable, HostNotFound, ShutdownInProgress, NetworkTimeout, NotWritablePrimary,
-# FailedToSatisfyReadPreference, PrimarySteppedDown, NotPrimaryNoSecondaryOk, ...
-MONGO_UNAVAILABLE_CODES = {6, 7, 89, 91, 133, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436}
+REQUEST_DB_TIMEOUT_S = 8.0   # дедлайн усіх операцій MongoDB одного HTTP-запиту
+# HostUnreachable, HostNotFound, MaxTimeMSExpired, ShutdownInProgress, NetworkTimeout,
+# NotWritablePrimary, FailedToSatisfyReadPreference, StaleDbVersion, PrimarySteppedDown, ...
+MONGO_UNAVAILABLE_CODES = {6, 7, 50, 89, 91, 133, 189, 249, 262, 9001, 10107, 11600, 11602, 13435, 13436}
 
 
 @dataclass
@@ -89,7 +92,12 @@ def create_app(c: Controllers) -> FastAPI:
     @app.middleware("http")
     async def served_by_header(request: Request, call_next):
         started = time.perf_counter()
-        response = await call_next(request)
+        # Дедлайн на всі звернення до MongoDB в межах запиту (CSOT, ContextVar): якщо шард
+        # завис (напр., єдиний живий член щойно перезапущено і він без первинного вузла не може
+        # оновити кеш маршрутизації — mongos чекає до ~150 с), користувач за кілька секунд
+        # отримує 503 або частковий результат, а потоки вебвузла не забиваються зависаннями
+        with pymongo.timeout(REQUEST_DB_TIMEOUT_S):
+            response = await call_next(request)
         response.headers["X-Served-By"] = served_by   # який вебвузол відповів (за балансувальником)
         path = request.url.path
         if path.startswith("/api/") and not path.startswith("/api/logs"):   # опитування журналу не логуємо
@@ -121,10 +129,13 @@ def create_app(c: Controllers) -> FastAPI:
         code = getattr(error, "code", None)
         if code == DOCUMENT_VALIDATION_FAILURE:
             return JSONResponse(status_code=422, content={"detail": f"Документ не пройшов $jsonSchema: {error}"})
-        if isinstance(error, ConnectionFailure) or code in MONGO_UNAVAILABLE_CODES:
-            log.error("MongoDB недоступна: %s", error)
-            return JSONResponse(status_code=503, content={"detail": "Частина сховища MongoDB тимчасово "
-                                                                    f"недоступна (шард/вузол): {error}"})
+        # getattr(error, "timeout") — дедлайн запиту (REQUEST_DB_TIMEOUT_S) вичерпано
+        if isinstance(error, ConnectionFailure) or code in MONGO_UNAVAILABLE_CODES or getattr(error, "timeout", False):
+            log.error("MongoDB недоступна: %s", str(error)[:300])
+            return JSONResponse(status_code=503, content={
+                "detail": "Частина даних тимчасово недоступна (шард MongoDB не відповідає). "
+                          "Ми вже відновлюємо роботу — спробуйте за кілька секунд.",
+                "error": str(error).split(", full error")[0][:200]})
         log.exception("Помилка MongoDB")
         return JSONResponse(status_code=500, content={"detail": str(error)})
 
@@ -259,6 +270,15 @@ def create_app(c: Controllers) -> FastAPI:
     @app.get("/api/analytics/distribution", response_model=None)
     def shard_distribution():
         return c.analytics.distribution()
+
+    # Діаграма вузьких місць: останній результат `python -m fashion.main capacity`
+    @app.get("/api/capacity", response_model=None)
+    def capacity_report():
+        path = Path(os.getenv("LOG_DIR", "logs")) / "capacity.json"
+        if not path.exists():
+            return JSONResponse(status_code=404, content={
+                "detail": "Вимірювань ще немає: docker compose run --rm tools python -m fashion.main capacity"})
+        return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
 
     # Панель керування: швидкості генератора і фонового читання, статистика
     def monitor_or_503():

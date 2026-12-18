@@ -1,10 +1,11 @@
 """Neo4j: граф дизайнерів, брендів і колекцій; колаборації та рекомендації."""
 import logging
+import time
 from uuid import UUID
 
 from neo4j import Driver as Neo4jDriver
 from neo4j import RoutingControl
-from neo4j.exceptions import ServiceUnavailable, SessionExpired
+from neo4j.exceptions import DriverError
 
 from fashion.adapters.storage.cluster_nodes import node_of
 from fashion.application.dto import (
@@ -104,17 +105,45 @@ def init_neo4j_schema(driver: Neo4jDriver) -> None:
             driver.execute_query(statement)
 
 
+def _is_unavailable(error: Exception) -> bool:
+    """Neo4j недоступний: збій з'єднання драйвера (ServiceUnavailable, SessionExpired тощо),
+    мережева помилка або ім'я вузла не резолвиться — контейнер/сервер вимкнено
+    (драйвер кидає тоді ValueError «Cannot resolve address»)."""
+    return (isinstance(error, (DriverError, OSError))
+            or (isinstance(error, ValueError) and "resolve address" in str(error)))
+
+
 class _Neo4jRepository:
+    """Запобіжник (circuit breaker) на читання: після збою Neo4j BREAKER_SECONDS запити з
+    шляху користувача до нього не йдуть зовсім — картка відкривається одразу з тим, що є
+    в MongoDB, замість чекати таймаут з'єднання (≈4 с) на кожному запиті. Спільний для
+    всіх репозиторіїв процесу: сервер Neo4j один. Запис (проєкцію) цей запобіжник не
+    зачіпає: у проєктора свій, а відновлення з outbox має пробувати з'єднатися завжди."""
+    BREAKER_SECONDS = 15.0
+    _open_until = 0.0
+
     def __init__(self, driver: Neo4jDriver):
         self._driver = driver
         self._log = logging.getLogger("fashion.db.neo4j")
 
     def _query(self, name: str, cypher: str, write: bool = False, **params) -> list:
+        if not write and time.monotonic() < _Neo4jRepository._open_until:
+            raise DependencyUnavailableError("Neo4j: недоступний (запобіжник відкрито після недавнього збою)")
         try:
             records, summary, _ = self._driver.execute_query(
                 cypher, params, routing_=RoutingControl.WRITE if write else RoutingControl.READ)
-        except (ServiceUnavailable, SessionExpired) as error:
+        except Exception as error:
+            if not _is_unavailable(error):
+                raise
+            if not write:
+                if time.monotonic() >= _Neo4jRepository._open_until:
+                    self._log.warning("Neo4j недоступний (%s): %.0f с графові дані не запитуються",
+                                      error, self.BREAKER_SECONDS)
+                _Neo4jRepository._open_until = time.monotonic() + self.BREAKER_SECONDS
             raise DependencyUnavailableError(f"Neo4j: {error}") from error
+        if not write and _Neo4jRepository._open_until:
+            _Neo4jRepository._open_until = 0.0
+            self._log.info("Neo4j знову доступний")
         if self._log.isEnabledFor(logging.DEBUG):
             self._log.debug("%s -> %s %d мс (перший рядок %d мс)", name, summary.server.address,
                             (summary.result_available_after or 0) + (summary.result_consumed_after or 0),

@@ -1,9 +1,11 @@
 """MongoDB: статистика сховища, запити напряму до шардів, стан реплік."""
+import logging
 import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+import pymongo
 from pymongo import MongoClient, ReadPreference
 from pymongo.errors import PyMongoError
 
@@ -12,9 +14,18 @@ from fashion.adapters.storage.mongo import is_sharded_cluster, mongo_client
 from fashion.application.dto import (
     ClusterComponentDto, ReplicaMemberDto, ShardDistributionDto, ShardMapResultDto,
 )
+from fashion.application.errors import DependencyUnavailableError
 from fashion.application.ports_out import (
     ClusterStatusRepository, ShardQueryRepository, StorageStatsRepository,
 )
+
+
+log = logging.getLogger("fashion.db.mongo")
+
+
+def _short(error: Exception) -> str:
+    """Перший рядок помилки драйвера без довгого переліку серверів топології."""
+    return str(error).split(", Timeout:")[0].split(", full error")[0][:200]
 
 
 class MongoStorageStatsRepository(StorageStatsRepository):
@@ -51,7 +62,7 @@ class MongoShardQueryRepository(ShardQueryRepository):
                     for shard in self._client.admin.command("listShards")["shards"]:
                         replica_set, hosts = shard["host"].split("/", 1)
                         shard_client = mongo_client(f"mongodb://{hosts}/?replicaSet={replica_set}",
-                                                    serverSelectionTimeoutMS=10_000,
+                                                    serverSelectionTimeoutMS=3_000,
                                                     readPreference="secondaryPreferred")
                         shards.append((shard["_id"], hosts, shard_client))
                     self._shard_clients = shards
@@ -61,13 +72,21 @@ class MongoShardQueryRepository(ShardQueryRepository):
             return self._shard_clients
 
     def _map_on_shard(self, shard: str, hosts: str, client: MongoClient) -> ShardMapResultDto:
+        """Map на одному шарді. Читання — з будь-якого живого члена набору (secondaryPreferred),
+        тож шард відповідає, доки живий хоч один з трьох членів (навіть без первинного).
+        Якщо не відповідає жоден — шард позначається недоступним, а не валить увесь запит."""
         started = time.perf_counter()
         counts: dict[str, dict[str, int]] = defaultdict(dict)
         documents = 0
-        cursor = client[self._db_name]["garments"].aggregate(self.MAP_PIPELINE)
-        for row in cursor:
-            counts[row["_id"]["material"]][row["_id"]["type"]] = row["count"]
-            documents += row["count"]
+        try:
+            cursor = client[self._db_name]["garments"].aggregate(self.MAP_PIPELINE)
+            for row in cursor:
+                counts[row["_id"]["material"]][row["_id"]["type"]] = row["count"]
+                documents += row["count"]
+        except PyMongoError as error:
+            log.warning("Map-reduce: шард %s недоступний (%s)", shard, type(error).__name__)
+            return ShardMapResultDto(shard, hosts, {}, 0, round((time.perf_counter() - started) * 1000, 2),
+                                     available=False, error=_short(error))
         elapsed_ms = (time.perf_counter() - started) * 1000
         address = cursor.address if hasattr(cursor, "address") and cursor.address else None
         host = f"{address[0]}:{address[1]}" if address else hosts
@@ -78,14 +97,30 @@ class MongoShardQueryRepository(ShardQueryRepository):
         with ThreadPoolExecutor(max_workers=len(shards)) as pool:  # шарди опитуються паралельно
             return list(pool.map(lambda shard: self._map_on_shard(*shard), shards))
 
+    ROUTER_TIMEOUT_S = 3.0
+
     def aggregate_garment_materials_via_router(self) -> dict[str, int]:
-        rows = self._client[self._db_name]["garments"].aggregate(self.ROUTER_PIPELINE)
+        """Контрольна агрегація через mongos. На відміну від map напряму, mongos вимагає, щоб
+        шард мав актуальні метадані маршрутизації; член, що лишився сам і щойно перезапустився,
+        без первинного вузла не може їх оновити, і mongos чекає до ~150 с. Тому — дедлайн."""
+        try:
+            with pymongo.timeout(self.ROUTER_TIMEOUT_S):
+                rows = list(self._client[self._db_name]["garments"].aggregate(self.ROUTER_PIPELINE))
+        except PyMongoError as error:
+            raise DependencyUnavailableError(f"mongos: {_short(error)}") from error
         return {row["_id"]: row["count"] for row in rows}
 
+    def _count_on_shard(self, shard: str, hosts: str, client: MongoClient) -> ShardDistributionDto:
+        try:
+            return ShardDistributionDto(shard, hosts, {name: client[self._db_name][name].count_documents({})
+                                                       for name in self.COLLECTIONS})
+        except PyMongoError as error:
+            return ShardDistributionDto(shard, hosts, {}, available=False, error=_short(error))
+
     def document_distribution(self) -> list[ShardDistributionDto]:
-        return [ShardDistributionDto(shard, host, {name: client[self._db_name][name].count_documents({})
-                                                   for name in self.COLLECTIONS})
-                for shard, host, client in self._shards()]
+        shards = self._shards()
+        with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+            return list(pool.map(lambda shard: self._count_on_shard(*shard), shards))
 
 
 class MongoClusterStatusRepository(ClusterStatusRepository):

@@ -30,11 +30,11 @@ async function brandPage(id) {
         <div><span class="muted">Головний дизайнер</span><br>${designerLink(head)}
           <p class="text">${esc(head.biography)}</p></div></div>
       <h2>Колекції бренду (${data.collections.length})</h2>${collectionCards(data.collections)}
-      <h2>Колаборації головного дизайнера (${data.collaborations.length})</h2>
-      ${collaborationsTable(data.collaborations)}
+      <h2>Колаборації головного дизайнера${isUnavailable(data, "collaborations") ? "" : ` (${data.collaborations.length})`}</h2>
+      ${graphSection(data, "collaborations", () => collaborationsTable(data.collaborations))}
       <h2>Схожі бренди</h2>
       <p class="muted">Спершу та сама стилістика, далі — більше спільних дизайнерів (граф Neo4j).</p>
-      ${similarBrandsTable(recommendations.data.similar_brands)}`;
+      ${graphSection(recommendations.data, "similar_brands", () => similarBrandsTable(recommendations.data.similar_brands))}`;
     showFlow("brand", Math.max(ms, recommendations.ms));
   } catch (error) { fail(error); }
 }

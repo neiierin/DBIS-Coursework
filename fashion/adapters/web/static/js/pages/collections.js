@@ -83,7 +83,7 @@ async function garmentPage(id) {
       </dl></div>
       <h2>Рекомендації: речі з тієї ж колекції (${rec.same_collection_garments.length})</h2>
       ${garmentCards(rec.same_collection_garments, "Інших речей у колекції немає.")}
-      <h2>Рекомендації: схожі бренди</h2>${similarBrandsTable(rec.similar_brands)}`;
+      <h2>Рекомендації: схожі бренди</h2>${graphSection(rec, "similar_brands", () => similarBrandsTable(rec.similar_brands))}`;
     showFlow("garment", ms);
   } catch (error) { fail(error); }
 }

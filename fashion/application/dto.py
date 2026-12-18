@@ -30,11 +30,18 @@ class CollaborationDto:
     year: int
 
 
+GRAPH_UNAVAILABLE = "Інформація тимчасово недоступна, але ми робимо все, щоб це виправити"
+
+
 @dataclass
 class DesignerDetailsDto:
     designer: DesignerDto
     collections: list["CollectionDto"] = field(default_factory=list)
     collaborations: list[CollaborationDto] = field(default_factory=list)
+    # Розділи, які зараз не вдалося отримати (Neo4j недоступний), напр. ["collaborations"]:
+    # картка все одно відкривається з даними MongoDB, а замість розділу — повідомлення
+    unavailable: list[str] = field(default_factory=list)
+    unavailable_message: str = GRAPH_UNAVAILABLE
 
 
 @dataclass
@@ -67,6 +74,8 @@ class BrandDetailsDto:
     head_designer: DesignerDto
     collaborations: list[CollaborationDto] = field(default_factory=list)
     collections: list["CollectionDto"] = field(default_factory=list)
+    unavailable: list[str] = field(default_factory=list)
+    unavailable_message: str = GRAPH_UNAVAILABLE
 
 
 #Collection / Garment
@@ -197,6 +206,8 @@ class ShardMapResultDto:
     counts: dict[str, dict[str, int]]  # матеріал -> тип -> кількість
     documents: int
     elapsed_ms: float
+    available: bool = True        # False — жоден член набору реплік шарду не відповідає
+    error: str = ""
 
 
 @dataclass
@@ -206,6 +217,8 @@ class ShardSummaryDto:
     documents: int
     groups: int
     elapsed_ms: float
+    available: bool = True
+    error: str = ""
 
 
 @dataclass
@@ -226,7 +239,11 @@ class MapReduceResultDto:
     map_ms: float
     reduce_ms: float
     router_ms: float
-    router_check_ok: bool
+    router_check_ok: bool | None   # None — перевірку через mongos не виконано (шард недоступний)
+    router_error: str = ""         # чому перевірку пропущено
+    # Шарди, з яких не вдалося прочитати жодного члена набору реплік: результат частковий
+    # (без їхніх документів), але сторінка працює. Порожній список — результат повний.
+    unavailable_shards: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -234,6 +251,8 @@ class ShardDistributionDto:
     shard: str
     host: str
     counts: dict[str, int]  # колекція MongoDB -> кількість документів на шарді
+    available: bool = True
+    error: str = ""
 
 
 #Рекомендації
@@ -256,6 +275,8 @@ class SimilarBrandDto:
 class RecommendationDto:
     similar_brands: list[SimilarBrandDto] = field(default_factory=list)
     same_collection_garments: list[GarmentDto] = field(default_factory=list)
+    unavailable: list[str] = field(default_factory=list)   # ["similar_brands"], якщо Neo4j недоступний
+    unavailable_message: str = GRAPH_UNAVAILABLE
 
 
 @dataclass

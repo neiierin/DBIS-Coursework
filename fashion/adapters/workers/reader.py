@@ -7,6 +7,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
+import pymongo
+
 from fashion.application.ports_in import BrandUseCase, CollectionUseCase, WorkerUseCase
 
 
@@ -21,6 +23,7 @@ class ShadowReader:
     MAX_REPEAT_SHARE = 0.20
     BRAND_SHARE = 0.3
     SAMPLE_SIZE = 500
+    READ_TIMEOUT_S = 5.0
 
     def __init__(self, collections: CollectionUseCase, brands: BrandUseCase, workers: WorkerUseCase,
                  threads: int = 16, seed: int | None = None):
@@ -108,6 +111,11 @@ class ShadowReader:
             return collection_id, False
 
     def _read_one(self) -> None:
+        # Дедлайн звернень до MongoDB (CSOT): завислий шард не займає потоки читача хвилинами
+        with pymongo.timeout(self.READ_TIMEOUT_S):
+            self._read_one_timed()
+
+    def _read_one_timed(self) -> None:
         started = time.perf_counter()
         try:
             if self._brand_ids and self._random.random() < self.BRAND_SHARE:

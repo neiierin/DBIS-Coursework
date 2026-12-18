@@ -26,6 +26,11 @@ from fashion.application.services.search import (
 )
 
 
+def _unavailable(**sections) -> list[str]:
+    """Розділи картки, які сервіс повернув як None (допоміжне сховище недоступне)."""
+    return [name for name, value in sections.items() if value is None]
+
+
 class DesignerFacade(DesignerUseCase):
     def __init__(self, information: DesignerInformationService,
                  collaboration: CollaborationService):
@@ -36,10 +41,12 @@ class DesignerFacade(DesignerUseCase):
         return self._information.create(dto)
 
     def get_designer(self, designer_id: UUID) -> DesignerDetailsDto:
+        collaborations = self._collaboration.get_collaborations(designer_id)
         return DesignerDetailsDto(
             designer=self._information.get_by_id(designer_id),
             collections=self._collaboration.get_collections(designer_id),
-            collaborations=self._collaboration.get_collaborations(designer_id),
+            collaborations=collaborations or [],
+            unavailable=_unavailable(collaborations=collaborations),
         )
 
     def list_designers(self, page: int, size: int, order: str = "new") -> list[DesignerCardDto]:
@@ -66,11 +73,13 @@ class BrandFacade(BrandUseCase):
 
     def get_brand(self, brand_id: UUID) -> BrandDetailsDto:
         brand = self._information.get_by_id(brand_id)
+        collaborations = self._collaboration.get_collaborations(brand.head_designer_id)
         return BrandDetailsDto(
             brand=brand,
             head_designer=self._collaboration.get_head_designer(brand.head_designer_id),
-            collaborations=self._collaboration.get_collaborations(brand.head_designer_id),
+            collaborations=collaborations or [],
             collections=self._collections.get_by_brand(brand_id),
+            unavailable=_unavailable(collaborations=collaborations),
         )
 
     def list_brands(self, page: int, size: int, order: str = "new") -> list[BrandDto]:
@@ -174,19 +183,23 @@ class RecommendationFacade(RecommendationUseCase):
 
     def recommend_for_brand(self, brand_id: UUID) -> RecommendationDto:
         self._brands.get_by_id(brand_id)  # 404, якщо бренду немає
-        return RecommendationDto(similar_brands=self._recommendation.similar_brands(brand_id))
+        # Повністю спирається на Neo4j: при його відмові — 200 з позначкою «тимчасово недоступно»
+        similar = self._recommendation.similar_brands(brand_id)
+        return RecommendationDto(similar_brands=similar or [], unavailable=_unavailable(similar_brands=similar))
 
     def garment_card(self, garment_id: UUID) -> GarmentDetailsDto:
         garment = self._garments.get_by_id(garment_id)
         collection = self._collections.get_by_id(garment.collection_id)
+        similar = self._recommendation.similar_brands(collection.brand_id)
         return GarmentDetailsDto(
             garment=garment,
             collection=collection,
             brand=self._brands.get_by_id(collection.brand_id),
             recommendations=RecommendationDto(
-                similar_brands=self._recommendation.similar_brands(collection.brand_id),
+                similar_brands=similar or [],
                 same_collection_garments=self._recommendation.same_collection_garments(
                     collection.id, exclude_id=garment.id),
+                unavailable=_unavailable(similar_brands=similar),
             ),
         )
 

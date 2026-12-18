@@ -17,6 +17,7 @@ async function route() {
   if (section === "brands") return id ? brandPage(id) : brandsPage(params);
   if (section === "search") return searchPage(params);
   if (section === "analytics") return analyticsPage();
+  if (section === "capacity") return capacityPage();
   if (section === "cluster") return clusterPage();
   if (section === "logs") return logsPage(params);
   location.hash = "#/monitor";

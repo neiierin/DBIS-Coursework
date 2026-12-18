@@ -136,6 +136,8 @@ mark { background: var(--mark); color: #522131; padding: 0 2px; }
 
 .error { background: var(--bad-soft); color: var(--bad); border: 1px solid #ecc6b4; padding: 14px 18px; }
 .loading { color: var(--muted); }
+/* Частина сторінки тимчасово недоступна (Neo4j, шард): решта картки показується як звичайно */
+.notice { background: var(--soft); color: var(--warn); border-left: 3px solid var(--warn); padding: 12px 16px; margin: 8px 0; }
 
 .status { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; white-space: nowrap; }
 .status.found, .status.ok { color: var(--green); }
@@ -318,3 +320,17 @@ button.power.off { background: var(--green); border-color: var(--green); color: 
 
 .review { margin: 0; padding: 2px 0 2px 18px; border-left: 3px solid var(--red); font-family: var(--serif);
   font-size: 18px; font-style: italic; line-height: 1.55; }
+
+/* ---------- Вузькі місця: воронка пропускної здатності ---------- */
+.funnel { margin: 8px 0 14px; border-top: 1px solid var(--line); }
+.funnel-row { display: grid; grid-template-columns: 300px 1fr 190px; gap: 18px; align-items: center;
+  padding: 9px 0; border-bottom: 1px solid var(--line); }
+.funnel-label b { display: block; font-weight: 600; font-size: 14px; }
+.funnel-label small, .funnel-meta { color: var(--muted); font-size: 12px; }
+.funnel-track { display: flex; justify-content: center; }
+.funnel-bar { background: var(--ink); color: var(--white); padding: 7px 10px; text-align: center; white-space: nowrap;
+  font-variant-numeric: tabular-nums; font-size: 14px; min-width: max-content; }
+.funnel-bar small { opacity: .75; font-size: 11px; }
+.funnel-row.widest .funnel-bar { background: var(--green); }
+.funnel-row.narrowest .funnel-bar { background: var(--red); }
+.funnel-row.narrowest .funnel-label b { color: var(--red); }

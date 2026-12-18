@@ -26,9 +26,9 @@ async function designerPage(id) {
         <div class="hero-text"><h1 data-eyebrow="Дизайнер">${esc(d.name)}</h1><p class="subtitle"><span class="tag">${esc(d.style)}</span></p></div></div>
       <div class="card text">${esc(d.biography)}</div>
       <h2>Колекції (${data.collections.length})</h2>${collectionCards(data.collections)}
-      <h2>Колаборації (${data.collaborations.length})</h2>
+      <h2>Колаборації${isUnavailable(data, "collaborations") ? "" : ` (${data.collaborations.length})`}</h2>
       <p class="muted">Дизайнери, з якими разом створено колекції (граф Neo4j).</p>
-      ${collaborationsTable(data.collaborations)}`;
+      ${graphSection(data, "collaborations", () => collaborationsTable(data.collaborations))}`;
     showFlow("designer", ms);
   } catch (error) { fail(error); }
 }
